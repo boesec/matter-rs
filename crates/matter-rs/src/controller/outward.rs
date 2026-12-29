@@ -36,7 +36,9 @@ use matter_rs_engine::{
 use serde_json::{Value as Json, json};
 use tokio::sync::{mpsc, oneshot};
 
+use super::ControllerService;
 use super::outcome::{Outcome, Outcomes};
+use super::updates::{NodeFacts, Updates};
 
 /// How many requests may wait for one node.
 pub(crate) const QUEUE: usize = 16;
@@ -109,9 +111,13 @@ impl Outward {
         own_unique_id: String,
         outcomes: Arc<Outcomes>,
         groups: Arc<super::groups::Sender>,
+        updates: Arc<Updates>,
+        service: ControllerService,
     ) -> Self {
         let requests = Arc::new(Requests {
             groups,
+            updates,
+            service,
             controller,
             runtime: tokio::runtime::Handle::current(),
             queues: Mutex::new(HashMap::new()),
@@ -211,6 +217,11 @@ impl Outward {
         });
         let (device, values, measured) = self.describe(view);
         self.hub.put_measured(device, reachable, values, measured);
+    }
+
+    /// Shows what is known of the firmware of the nodes the registry was loaded with.
+    pub(super) fn firmware(&self, updates: &Updates, facts: &[NodeFacts]) {
+        updates.show(&self.hub, facts);
     }
 
     /// The registry is loaded: every node it has is in the picture.
@@ -405,6 +416,9 @@ pub(super) struct Requests {
     /// Where commands for groups leave from.
     #[cfg_attr(not(feature = "groups"), allow(dead_code, reason = "used with groups"))]
     groups: Arc<super::groups::Sender>,
+    /// Installs firmware updates, and what it asks the nodes through.
+    updates: Arc<Updates>,
+    service: ControllerService,
     controller: Arc<dyn ControllerRunning>,
     runtime: tokio::runtime::Handle,
     queues: Mutex<HashMap<NodeId, mpsc::Sender<Job>>>,
@@ -531,6 +545,14 @@ impl ControlledHost for Requests {
                 SendError::Engine(error) => engine_error(&error),
             })
         })
+    }
+
+    fn install_update(
+        &self,
+        node: NodeId,
+        version: u32,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        Box::pin(Arc::clone(&self.updates).install_and_wait(self.service.clone(), node, version))
     }
 
     fn request(

@@ -52,6 +52,14 @@
 //! 4. However it ends, the copy is deleted, the result is kept as the node's last result
 //!    and *in progress* is taken out of the storage.
 //!
+//! # The adapters
+//!
+//! What is known of a node's firmware is shown to the adapters as well
+//! ([`Updates::run_shown`]), as the types of their contract have it: what the state of a
+//! node says, without the operator's file names and settings. An installation an adapter asks
+//! for ([`Updates::install_and_wait`]) goes through the same entry as every other one, and is
+//! answered when the update has ended.
+//!
 //! [`Updates::cancel`] ends an update: a download at once, an update the engine runs until
 //! the device was told to apply the image.
 //!
@@ -98,6 +106,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use matter_rs_adapter_api::controlled::{
+    ControlledHub, EndedUpdate, FirmwareUpdate, FirmwareVersion, FoundUpdate, RunningUpdate,
+    SetError, UpdateAvailability, UpdateSource,
+};
 use matter_rs_controller::NodeView;
 use matter_rs_controller::updates::{
     Availability, Ledger as Known, Listed, Source, Stored, applies, choose,
@@ -108,9 +120,9 @@ use matter_rs_engine::{
     Storage, UpdateEnd, UpdateRequest, UpdateStep, Value as Matter,
 };
 use matter_rs_paa::Ledger;
-use matter_rs_paa::software::{SoftwareLedger, SoftwareVersion, check_image_url};
+use matter_rs_paa::software::{SoftwareLedger, SoftwareVersion, check_image_url, web_address};
 use serde_json::{Map, Value, json};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tracing::{info, warn};
 
 use super::{ControllerService, actor, unix_seconds};
@@ -145,6 +157,9 @@ const MAX_FAILING: Duration = Duration::from_secs(30);
 
 /// The most failures of one question that are named; the others are counted.
 const MAX_NAMED_PROBLEMS: usize = 3;
+
+/// The end of an update that was installed.
+const UPDATED: &str = "updated";
 
 /// How often a cancellation is repeated while the engine has not begun the update.
 const CANCEL_TRIES: usize = 20;
@@ -284,6 +299,11 @@ pub(super) fn facts(view: &NodeView<'_>) -> NodeFacts {
                 .any(|endpoint| endpoint.clusters.contains_key(&OTA_REQUESTOR))
         }),
     }
+}
+
+/// Whether a report about this attribute may change the product or the version of a node.
+pub(super) fn names_firmware(path: &ConcreteAttributePath) -> bool {
+    path.endpoint == ROOT && path.cluster == BASIC_INFORMATION
 }
 
 impl NodeFacts {
@@ -479,6 +499,17 @@ impl Current {
         }
     }
 
+    /// How much of the step is done, in whole percent, for the steps that can tell.
+    fn percent(&self) -> Option<u8> {
+        let (done, size) = match self.phase {
+            Phase::Staging => self.download,
+            Phase::Engine(Some(UpdateStep::Transferring)) => self.transfer,
+            Phase::Engine(_) => None,
+        }?;
+        let percent = u128::from(done.min(size)) * 100 / u128::from(size.max(1));
+        u8::try_from(percent).ok()
+    }
+
     fn to_json(&self) -> Value {
         let amount = |amount: Option<(u64, u64)>| {
             amount.map(|(done, size)| json!({ "done": done, "size": size }))
@@ -644,6 +675,8 @@ struct Plan {
     node: u64,
     found: Found,
     cancel: Arc<Cancel>,
+    /// Told how the update ended, for whoever waits for it.
+    done: oneshot::Sender<Outcome>,
 }
 
 #[derive(Default)]
@@ -666,6 +699,16 @@ pub(crate) struct Updates {
     state: Mutex<State>,
     /// One question to the ledgers at a time.
     asking: tokio::sync::Mutex<()>,
+    /// Told whenever something changed that the adapters are shown.
+    changed: Notify,
+}
+
+/// The source as the contract of the adapters has it.
+const fn source_shown(source: Source) -> UpdateSource {
+    match source {
+        Source::Ledger => UpdateSource::Ledger,
+        Source::Folder => UpdateSource::Folder,
+    }
 }
 
 /// Why the file of a version of the ledger cannot be used, or what installing it needs.
@@ -737,6 +780,7 @@ impl Updates {
             controller,
             state: Mutex::default(),
             asking: tokio::sync::Mutex::new(()),
+            changed: Notify::new(),
         };
         updates.restore();
         // Only what is there is removed: a service that never installed anything makes no
@@ -865,7 +909,10 @@ impl Updates {
                 "the folder of update files cannot be read"
             );
         }
-        self.state().folder = scan;
+        if scan != previous {
+            self.state().folder = scan;
+            self.changed();
+        }
     }
 
     /// What the ledgers have for a product, newer than `above`. What cannot be asked or
@@ -998,8 +1045,13 @@ impl Updates {
                 first_error.get_or_insert_with(|| error.clone());
             }
             product.error = error;
+            drop(state);
+            // One product after the other: a ledger that is slow for the next one does not
+            // hold this one back.
+            self.changed();
         }
         self.state().last_check = Some((SystemTime::now(), first_error));
+        self.changed();
     }
 
     /// Keeps the findings current for as long as it runs: the folder is looked at once a
@@ -1097,63 +1149,60 @@ impl Updates {
             Availability::UpToDate if said.iter().any(Option::is_none) => Availability::Unknown,
             decided => decided,
         };
-        let found =
-            match &availability {
-                Availability::Available {
-                    version,
-                    source: Source::Folder,
-                } => images
-                    .iter()
-                    .find(|image| image.header.software_version == *version)
-                    .map(|image| Found {
+        let found = match &availability {
+            Availability::Available {
+                version,
+                source: Source::Folder,
+            } => images
+                .iter()
+                .find(|image| image.header.software_version == *version)
+                .map(|image| Found {
+                    version: *version,
+                    version_string: Some(image.header.software_version_string.clone())
+                        .filter(|text| !text.is_empty()),
+                    release_notes: image.header.release_notes_url.clone().and_then(web_address),
+                    size: image.size,
+                    origin: Origin::Folder {
+                        name: image.name.clone(),
+                        path: image.path.clone(),
+                        header: image.header.clone(),
+                    },
+                }),
+            Availability::Available {
+                version,
+                source: Source::Ledger,
+            } => records
+                .iter()
+                .filter(|record| record.listed.version == *version)
+                .find_map(|record| {
+                    // Two ledgers may list the version: the one with a usable file.
+                    let software = record.software.as_ref().filter(|_| {
+                        record.listed.valid
+                            && record.listed.unusable.is_none()
+                            && fact.version.is_some_and(|installed| {
+                                applies(
+                                    installed,
+                                    record.listed.min_applicable,
+                                    record.listed.max_applicable,
+                                )
+                            })
+                    })?;
+                    let (url, size, digest) =
+                        usable(software, &record.ledger, self.settings.max_image_size).ok()?;
+                    Some(Found {
                         version: *version,
-                        version_string: Some(image.header.software_version_string.clone())
-                            .filter(|text| !text.is_empty()),
-                        release_notes: image.header.release_notes_url.clone().filter(|url| {
-                            url.starts_with("https://") || url.starts_with("http://")
-                        }),
-                        size: image.size,
-                        origin: Origin::Folder {
-                            name: image.name.clone(),
-                            path: image.path.clone(),
-                            header: image.header.clone(),
+                        version_string: software.version_string.clone(),
+                        release_notes: software.release_notes_url.clone(),
+                        size,
+                        origin: Origin::Ledger {
+                            ledger: record.ledger.clone(),
+                            url,
+                            digest,
                         },
-                    }),
-                Availability::Available {
-                    version,
-                    source: Source::Ledger,
-                } => records
-                    .iter()
-                    .filter(|record| record.listed.version == *version)
-                    .find_map(|record| {
-                        // Two ledgers may list the version: the one with a usable file.
-                        let software = record.software.as_ref().filter(|_| {
-                            record.listed.valid
-                                && record.listed.unusable.is_none()
-                                && fact.version.is_some_and(|installed| {
-                                    applies(
-                                        installed,
-                                        record.listed.min_applicable,
-                                        record.listed.max_applicable,
-                                    )
-                                })
-                        })?;
-                        let (url, size, digest) =
-                            usable(software, &record.ledger, self.settings.max_image_size).ok()?;
-                        Some(Found {
-                            version: *version,
-                            version_string: software.version_string.clone(),
-                            release_notes: software.release_notes_url.clone(),
-                            size,
-                            origin: Origin::Ledger {
-                                ledger: record.ledger.clone(),
-                                url,
-                                digest,
-                            },
-                        })
-                    }),
-                _ => None,
-            };
+                    })
+                }),
+            _ => None,
+        };
         (availability, found)
     }
 
@@ -1199,6 +1248,100 @@ impl Updates {
                 .map(Current::to_json),
             "last": state.last.get(&fact.node).map(Outcome::to_json),
         })
+    }
+
+    /// Says that something changed that the adapters are shown.
+    pub(super) fn changed(&self) {
+        self.changed.notify_one();
+    }
+
+    /// The firmware of a node as the adapters see it; `None` for a device that takes no
+    /// updates, or of which that is not known yet.
+    fn shown(&self, fact: &NodeFacts, state: &State) -> Option<FirmwareUpdate> {
+        fact.requestor.filter(|takes| *takes)?;
+        let (availability, found) = self.found(fact, state);
+        let availability = match (availability, found) {
+            (_, Some(found)) => UpdateAvailability::Available(FoundUpdate {
+                source: source_shown(found.source()),
+                version: FirmwareVersion {
+                    number: found.version,
+                    text: found.version_string,
+                },
+                size: found.size,
+                release_notes: found.release_notes,
+            }),
+            (Availability::UpToDate, None) => UpdateAvailability::UpToDate,
+            (Availability::NoInformation, None) => UpdateAvailability::NoInformation,
+            (Availability::NewerWithoutFile { version, reason }, None) => {
+                UpdateAvailability::NewerWithoutFile { version, reason }
+            }
+            // An update without what installing it needs is not offered.
+            (Availability::Unknown | Availability::Available { .. }, None) => {
+                UpdateAvailability::Unknown
+            }
+        };
+        Some(FirmwareUpdate {
+            installed: fact.version.map(|number| FirmwareVersion {
+                number,
+                text: fact.version_string.clone(),
+            }),
+            availability,
+            error: fact
+                .product()
+                .and_then(|product| state.products.get(&product))
+                .and_then(|product| product.error.clone()),
+            running: state
+                .current
+                .as_ref()
+                .filter(|current| current.node == fact.node)
+                .map(|current| RunningUpdate {
+                    version: current.version,
+                    source: source_shown(current.source),
+                    step: current.step(),
+                    percent: current.percent(),
+                    started: unix_seconds(current.started),
+                }),
+            last: state.last.get(&fact.node).map(|last| EndedUpdate {
+                version: last.version,
+                source: source_shown(last.source),
+                from_version: last.from_version,
+                started: last.started,
+                ended: last.ended,
+                end: last.end.clone(),
+                message: last.message.clone(),
+            }),
+        })
+    }
+
+    /// Shows the adapters what is known of the firmware of these nodes.
+    pub(super) fn show(&self, hub: &ControlledHub, facts: &[NodeFacts]) {
+        let shown: Vec<_> = {
+            let state = self.state();
+            facts
+                .iter()
+                .map(|fact| (NodeId::new(fact.node), self.shown(fact, &state)))
+                .collect()
+        };
+        for (node, update) in shown {
+            hub.update(node, update);
+        }
+    }
+
+    /// Shows the adapters every change for as long as the controller runs.
+    pub(crate) async fn run_shown(
+        self: Arc<Self>,
+        service: ControllerService,
+        hub: Arc<ControlledHub>,
+    ) {
+        loop {
+            self.changed.notified().await;
+            match service.firmware().await {
+                Ok(facts) => self.show(&hub, &facts),
+                // A controller that is busy is asked again; one that ended answers no more.
+                Err(failure) if failure.code == ErrorCode::Timeout => self.changed(),
+                Err(_) => return,
+            }
+        }
     }
 
     /// Everything: every node, the update in progress, the ledgers, the folder, the limits.
@@ -1322,12 +1465,50 @@ impl Updates {
         node: u64,
         version: u32,
     ) -> Result<Value, Failure> {
+        self.begin(service, node, version)
+            .await
+            .map(|(answer, _)| answer)
+    }
+
+    /// Installs as [`install`](Self::install) does, for an adapter: the answer comes when
+    /// the update has ended, and only an update that was installed is a success.
+    pub(super) async fn install_and_wait(
+        self: Arc<Self>,
+        service: ControllerService,
+        node: NodeId,
+        version: u32,
+    ) -> Result<(), SetError> {
+        let begun = self.begin(&service, node.raw(), version).await;
+        // Nothing of the controller is held while the update runs.
+        drop((self, service));
+        let (_, done) = begun.map_err(|failure| match failure.code {
+            ErrorCode::UnknownNode => SetError::UnknownDevice,
+            _ => SetError::Failed(failure.message),
+        })?;
+        match done.await {
+            Ok(outcome) if outcome.end == UPDATED => Ok(()),
+            Ok(outcome) => Err(SetError::Failed(format!(
+                "the update ended as {}: {}",
+                outcome.end, outcome.message
+            ))),
+            Err(_) => Err(SetError::NotRunning),
+        }
+    }
+
+    /// Begins an installation: the answer for whoever asked, and where its end is told.
+    async fn begin(
+        self: &Arc<Self>,
+        service: &ControllerService,
+        node: u64,
+        version: u32,
+    ) -> Result<(Value, oneshot::Receiver<Outcome>), Failure> {
         let facts = service.firmware().await?;
         let fact = facts
             .iter()
             .find(|fact| fact.node == node)
             .ok_or_else(|| unknown_node(node))?;
         self.read_folder().await;
+        let (done, ended) = oneshot::channel();
         let (plan, answer) = {
             let mut state = self.state();
             if let Some(current) = &state.current {
@@ -1402,12 +1583,14 @@ impl Updates {
                     node,
                     found,
                     cancel,
+                    done,
                 },
                 self.node_json(fact, &state),
             )
         };
+        self.changed();
         tokio::spawn(Arc::clone(self).carry_out(plan));
-        Ok(answer)
+        Ok((answer, ended))
     }
 
     /// Changes the update in progress, when it is the one of `node`.
@@ -1418,7 +1601,12 @@ impl Updates {
             .as_mut()
             .filter(|current| current.node == node)
         {
+            let before = (current.step(), current.percent());
             change(current);
+            // The adapters are shown the step and whole percents, not every block.
+            if before != (current.step(), current.percent()) {
+                self.changed();
+            }
         }
     }
 
@@ -1523,23 +1711,25 @@ impl Updates {
             "firmware update ended: {}",
             ended.message
         );
-        state.last.insert(
-            plan.node,
-            Outcome {
-                version: current.version,
-                source: current.source,
-                from_version: current.from_version,
-                started: unix_seconds(current.started),
-                ended: unix_seconds(SystemTime::now()),
-                end: String::from(ended.end),
-                message: ended.message,
-                fault: ended.fault.map(String::from),
-                runs: ended.runs,
-            },
-        );
+        let outcome = Outcome {
+            version: current.version,
+            source: current.source,
+            from_version: current.from_version,
+            started: unix_seconds(current.started),
+            ended: unix_seconds(SystemTime::now()),
+            end: String::from(ended.end),
+            message: ended.message,
+            fault: ended.fault.map(String::from),
+            runs: ended.runs,
+        };
+        state.last.insert(plan.node, outcome.clone());
         if let Err(error) = self.store(&state) {
             warn!(%error, "the result of the firmware update cannot be written down");
         }
+        drop(state);
+        self.changed();
+        // Nobody waits for it when it was asked for over the command line or the API.
+        let _ = plan.done.send(outcome);
     }
 
     async fn attempt(&self, plan: &Plan) -> Ended {

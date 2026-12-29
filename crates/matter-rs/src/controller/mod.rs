@@ -1642,8 +1642,9 @@ pub(crate) struct Host {
     service: ControllerService,
     stop: Option<oneshot::Sender<()>>,
     actor: Option<JoinHandle<()>>,
-    /// What keeps the findings of firmware updates current, where something is looked at.
-    finding: Option<JoinHandle<()>>,
+    /// What shows the adapters the firmware of the nodes, and what keeps the findings of
+    /// updates current where something is looked at.
+    updating: Vec<JoinHandle<()>>,
 }
 
 impl Host {
@@ -1697,36 +1698,43 @@ impl Host {
             Arc::clone(&storage),
             Arc::clone(&controller),
         );
+        let hub = Arc::clone(&outward.hub);
         let looks = shared.settings.updates.check || shared.settings.updates.dir.is_some();
-        let actor = tokio::spawn(actor::run(actor::Parts {
-            controller: Arc::clone(&controller),
-            storage,
-            updates: Arc::clone(&updates),
-            shared: Arc::clone(&shared),
-            ops: received,
-            commissioning: changes,
-            stop: stopped,
-            outward,
-            groups: Arc::clone(&groups),
-        }));
         let service = ControllerService {
-            shared,
+            shared: Arc::clone(&shared),
             ops,
             commissioning,
-            controller: Some(controller),
+            controller: Some(Arc::clone(&controller)),
             discoveries: Arc::new(Semaphore::new(DISCOVERIES)),
-            groups: Some(groups),
+            groups: Some(Arc::clone(&groups)),
             updates: Some(Arc::clone(&updates)),
             #[cfg(feature = "ble")]
             pairing: Arc::default(),
         };
+        let actor = tokio::spawn(actor::run(actor::Parts {
+            controller,
+            storage,
+            updates: Arc::clone(&updates),
+            shared,
+            ops: received,
+            commissioning: changes,
+            stop: stopped,
+            outward,
+            service: service.clone(),
+            groups,
+        }));
+        let mut updating = vec![tokio::spawn(
+            Arc::clone(&updates).run_shown(service.clone(), hub),
+        )];
         // Without a ledger and without a folder there is nothing to keep current.
-        let finding = looks.then(|| tokio::spawn(updates.run(service.clone())));
+        if looks {
+            updating.push(tokio::spawn(updates.run(service.clone())));
+        }
         Self {
             service,
             stop: Some(stop),
             actor: Some(actor),
-            finding,
+            updating,
         }
     }
 
@@ -1760,7 +1768,7 @@ impl Host {
             },
             stop: None,
             actor: None,
-            finding: None,
+            updating: Vec::new(),
         }
     }
 
@@ -1779,9 +1787,9 @@ impl Host {
                 health.phase = Phase::Stopping;
             }
         }
-        if let Some(finding) = self.finding.take() {
-            finding.abort();
-            let _ = finding.await;
+        for task in self.updating.drain(..) {
+            task.abort();
+            let _ = task.await;
         }
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());

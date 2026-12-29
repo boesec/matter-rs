@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use matter_rs_adapter_api::controlled::ControlledHub;
 use matter_rs_controller::registry::record::INDEX_KEY;
 use matter_rs_engine::testing::{
     FakeAttribute, FakeCluster, FakeControllerEngine, FakeDevice, FakeDeviceConfig, light,
@@ -93,6 +94,11 @@ impl World {
     /// Starts the node and the controller on the world's storage, as a start of the service
     /// does, after stopping the node that ran.
     async fn start_with(&self, settings: Settings) -> Host {
+        self.start_on(settings, ControlledHub::new()).await
+    }
+
+    /// Starts them with this picture for the adapters.
+    async fn start_on(&self, settings: Settings, hub: Arc<ControlledHub>) -> Host {
         if self.fake.node_is_running() {
             self.fake.stop_node().expect("the node stops");
         }
@@ -115,7 +121,12 @@ impl World {
             .expect("the controller starts");
         let controller: Arc<dyn ControllerRunning> = Arc::from(controller);
         let fabric = controller.fabric().await.ok();
-        Host::start(controller, fabric, storage, settings, None)
+        let outward = super::Outward {
+            hub,
+            own_unique_id: String::new(),
+            outcomes: Arc::default(),
+        };
+        Host::start_with(controller, fabric, storage, settings, None, outward)
     }
 
     async fn start(&self) -> Host {
