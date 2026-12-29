@@ -720,11 +720,11 @@ fn the_firmware_of_a_node_is_one_item_that_tells_the_states_apart() {
             "error": "ledger mainnet: does not answer",
             "in_progress": {
                 "version": 2, "source": "ledger", "step": "transferring", "percent": 41,
-                "started": 1_800_000_000,
+                "started": 1_800_000_000_000_u64,
             },
             "last": {
                 "version": 2, "source": "folder", "from_version": 1,
-                "started": 1_800_000_000, "ended": 1_800_000_060,
+                "started": 1_800_000_000_000_u64, "ended": 1_800_000_060_000_u64,
                 "end": "refused-by-device", "message": "it ended as refused-by-device",
             },
         })

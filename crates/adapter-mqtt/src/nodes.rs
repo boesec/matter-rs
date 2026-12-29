@@ -92,10 +92,12 @@ pub fn json_of_reading(value: Measured) -> Json {
 /// The firmware of a node as its `update` item shows it. Every member is always there; what
 /// is not known, or does not apply, is null.
 ///
-/// The texts come from the device, a ledger or a file and are passed on as JSON strings.
+/// The texts come from the device, a ledger or a file and are passed on as JSON strings. Times
+/// are milliseconds since the Unix epoch, as `ts` and `lc` around them.
 #[must_use]
 pub fn json_of_update(update: &FirmwareUpdate) -> Json {
     let version = |version: &FirmwareVersion| json!({ "version": version.number, "version_string": version.text });
+    let millis = |seconds: u64| seconds.saturating_mul(1000);
     let newer = match &update.availability {
         UpdateAvailability::NewerWithoutFile { version, reason } => {
             json!({ "version": version, "reason": reason })
@@ -119,14 +121,14 @@ pub fn json_of_update(update: &FirmwareUpdate) -> Json {
             "source": running.source.name(),
             "step": running.step,
             "percent": running.percent,
-            "started": running.started,
+            "started": millis(running.started),
         })),
         "last": update.last.as_ref().map(|last| json!({
             "version": last.version,
             "source": last.source.name(),
             "from_version": last.from_version,
-            "started": last.started,
-            "ended": last.ended,
+            "started": millis(last.started),
+            "ended": millis(last.ended),
             "end": last.end,
             "message": last.message,
         })),
