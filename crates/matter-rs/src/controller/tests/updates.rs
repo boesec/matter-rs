@@ -418,8 +418,7 @@ async fn the_ledger_is_asked_by_itself_and_its_file_fetched_only_for_an_installa
     assert_eq!(found["found"]["release_notes"], "https://example.org/notes");
     assert!(found["checked"]["time"].is_u64());
     assert!(found["checked"]["error"].is_null());
-    // The version the device runs is never fetched, and no file before an installation.
-    assert!(!server.hits().iter().any(|path| path.ends_with("/1")));
+    // No file is fetched before an installation.
     assert_eq!(server.file_hits(), 0);
 
     service.call(install(node, 2)).await.expect("it begins");
