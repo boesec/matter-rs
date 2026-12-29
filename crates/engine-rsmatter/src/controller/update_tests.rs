@@ -480,12 +480,13 @@ fn reported(event: &ControllerEvent, subscription: SubscriptionId) -> Vec<bool> 
 
 /// While one node fetches its image, another goes on as before: each change of it is
 /// reported, in order, on the subscription it already had, and it answers requests. The
-/// image is let through in slices, one for each change, so that the transfer goes on while
-/// the change is under way and cannot have ended before the last of them.
+/// image is let through in slices: some changes are made while the transfer waits for the
+/// next slice, some while the slice goes to the device, and the transfer cannot have ended
+/// before the last of them.
 #[test]
 fn an_update_leaves_the_subscriptions_of_other_nodes_alone() {
     const PAYLOAD: u64 = 1024 * 1024;
-    const CHANGES: u64 = 8;
+    const ROUNDS: u64 = 4;
 
     let world = World::new(UpdateBehaviour::Takes);
     let other = Light::new();
@@ -523,8 +524,8 @@ fn an_update_leaves_the_subscriptions_of_other_nodes_alone() {
     let version = firmware.software_version + 1;
     let pattern = PatternImage::new(firmware.vendor_id, firmware.product_id, version, PAYLOAD);
     let size = pattern.size();
-    // A slice before the first change, one for each change and one for the end.
-    let slice = size / (CHANGES + 2);
+    // A slice before the first change, one for each round and one for the end.
+    let slice = size / (ROUNDS + 2);
     let image = Arc::new(PacedImage::new(pattern, slice));
     let request = request(
         version,
@@ -540,11 +541,11 @@ fn an_update_leaves_the_subscriptions_of_other_nodes_alone() {
         });
         image.wait_until_held();
 
-        for change in 1..=CHANGES {
-            let on = change % 2 == 1;
-            image.allow(slice * (change + 1));
-            // In turns the change is the controller's command and the device's own.
-            if change % 4 < 2 {
+        // One change of the other light, by the controller's command or by the device itself,
+        // then the report of it and a read.
+        let mut change = |by_command: bool| {
+            let on = !expected[expected.len() - 1];
+            if by_command {
                 let command = CommandPath::new(other.endpoint(), ON_OFF, if on { ON } else { OFF });
                 let result = block_on_within(
                     world
@@ -561,7 +562,6 @@ fn an_update_leaves_the_subscriptions_of_other_nodes_alone() {
             pull_until(&world, &mut seen, |event| {
                 reported(event, subscription).contains(&on)
             });
-
             let reports = block_on_within(
                 world.controller.read(OTHER_NODE, vec![path.into()]),
                 TIMEOUT,
@@ -574,6 +574,14 @@ fn an_update_leaves_the_subscriptions_of_other_nodes_alone() {
                 )),
                 "{reports:?}"
             );
+        };
+
+        for round in 1..=ROUNDS {
+            // While the transfer waits for the image, as for a slow disk.
+            change(round % 2 == 0);
+            // And while blocks of it go to the device.
+            image.allow(slice * (round + 1));
+            change(round % 2 != 0);
             // The slice is through, and the transfer is still not at its end.
             image.wait_until_held();
         }
