@@ -219,8 +219,8 @@ pub(super) struct NodeFacts {
     product_id: Option<u16>,
     version: Option<u32>,
     version_string: Option<String>,
-    /// Whether the device has the OTA Software Update Requestor cluster; `None` while its
-    /// structure is not known.
+    /// Whether the device has the OTA Software Update Requestor cluster, on any endpoint;
+    /// `None` while its structure is not known.
     requestor: Option<bool>,
 }
 
@@ -256,11 +256,13 @@ pub(super) fn facts(view: &NodeView<'_>) -> NodeFacts {
             Some(Matter::Utf8(text)) if !text.is_empty() => Some(text.clone()),
             _ => None,
         },
+        // On whichever endpoint: the specification puts the requestor on the root endpoint,
+        // and devices built with matter.js have it on an endpoint of its own.
         requestor: (!structure.is_empty()).then(|| {
             structure
                 .endpoints
-                .get(&ROOT)
-                .is_some_and(|root| root.clusters.contains_key(&OTA_REQUESTOR))
+                .values()
+                .any(|endpoint| endpoint.clusters.contains_key(&OTA_REQUESTOR))
         }),
     }
 }

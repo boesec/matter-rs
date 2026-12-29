@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use matter_rs_engine::testing::update::{TestImage, sha256};
-use matter_rs_engine::testing::{FakeDevice, FakeDeviceConfig, FakeUpdateBehaviour};
-use matter_rs_engine::{AttestationPolicy, ProductId, Storage as _, VendorId};
+use matter_rs_engine::testing::{FakeDevice, FakeDeviceConfig, FakeEndpoint, FakeUpdateBehaviour};
+use matter_rs_engine::{
+    AttestationPolicy, ClusterId, EndpointId, ProductId, Storage as _, VendorId,
+};
 use matter_rs_paa::Ledger;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -385,6 +387,46 @@ async fn a_new_file_in_the_folder_is_noticed_without_a_restart() {
         code_of(service.call(install(plain_node, 3)).await),
         ErrorCode::UpdateNotFound
     );
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_requestor_on_an_endpoint_of_its_own_is_updated_as_well() {
+    let dir = folder("requestor-endpoint");
+    std::fs::write(dir.join("two.ota"), image(2).build()).unwrap();
+    let settings = with_updates("requestor-endpoint", |updates| {
+        updates.dir = Some(dir.clone());
+    });
+    let world = World::new();
+    let host = world.start_with(settings).await;
+    let service = host.service();
+    // As matter.js builds a device: the requestor is not on the root endpoint.
+    let mut config = FakeDeviceConfig::updatable(1);
+    let root = config
+        .endpoints
+        .iter_mut()
+        .find(|endpoint| endpoint.id == EndpointId::new(0))
+        .expect("a root endpoint");
+    let at = root
+        .clusters
+        .iter()
+        .position(|cluster| cluster.id == ClusterId::new(0x002A))
+        .expect("the requestor cluster");
+    let requestor = root.clusters.remove(at);
+    config.endpoints.push(FakeEndpoint {
+        id: EndpointId::new(2),
+        clusters: vec![requestor],
+    });
+    let device = world.fake.add_device(config);
+    let node = node_of(&service, &device).await;
+
+    let found = service.call(Request::UpdateStatus(node)).await.unwrap();
+    assert_eq!(found["updatable"], true, "{found}");
+    assert_eq!(found["availability"], "available");
+    service.call(install(node, 2)).await.expect("it begins");
+    let after = ended(&service, node).await;
+    assert_eq!(after["last"]["end"], "updated", "{after}");
+    assert_eq!(device.software_version(), Some(2));
     host.stop().await;
 }
 
