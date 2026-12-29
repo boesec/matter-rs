@@ -324,6 +324,16 @@ impl Light {
         )
     }
 
+    /// A light on a host with the clock `clock`.
+    pub(crate) fn on_clock(clock: crate::clock::ReadClock) -> Self {
+        Self::built_on(
+            RsMatterEngine::new().with_host_clock(clock),
+            identity("light"),
+            Arc::new(MemoryStorage::new()),
+            false,
+        )
+    }
+
     /// A light whose sockets never run empty while `floods` last.
     pub(crate) fn flooded(floods: crate::flood::Floods) -> Self {
         Self::built_on(

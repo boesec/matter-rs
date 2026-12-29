@@ -27,6 +27,7 @@ use rs_matter::im::subscriptions::DEFAULT_MAX_SUBSCRIPTIONS;
 use crate::addresses::Interfaces;
 use crate::attestation::check_attestation;
 use crate::channel::{Reply, Request, Shared};
+use crate::clock::{ReadClock, system_clock};
 #[cfg(feature = "controller")]
 use crate::controller::{Command, ControllerHandle, ControllerOptions, ControllerShared};
 use crate::node::{self, NodeConfig};
@@ -65,6 +66,7 @@ pub struct RsMatterEngine {
     response_timeout: Duration,
     endpoint_capacity: usize,
     interfaces: Interfaces,
+    host_clock: ReadClock,
     #[cfg(test)]
     floods: Option<crate::flood::Floods>,
     #[cfg(feature = "controller")]
@@ -109,6 +111,7 @@ impl RsMatterEngine {
             response_timeout: DEFAULT_RESPONSE_TIMEOUT,
             endpoint_capacity: DEFAULT_ENDPOINT_CAPACITY,
             interfaces: Interfaces::default(),
+            host_clock: system_clock(),
             #[cfg(test)]
             floods: None,
             #[cfg(feature = "controller")]
@@ -257,6 +260,14 @@ impl RsMatterEngine {
     #[cfg(test)]
     pub(crate) fn with_interfaces(mut self, interfaces: Interfaces) -> Self {
         self.interfaces = interfaces;
+        self
+    }
+
+    /// Replaces the clock of the host, which the node takes its time from. For in-process
+    /// tests, which move a clock of their own.
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn with_host_clock(mut self, clock: ReadClock) -> Self {
+        self.host_clock = clock;
         self
     }
 
@@ -409,6 +420,7 @@ impl Engine for RsMatterEngine {
                     response_timeout: self.response_timeout,
                     endpoint_capacity: self.endpoint_capacity,
                     interfaces: self.interfaces.clone(),
+                    host_clock: Arc::clone(&self.host_clock),
                     #[cfg(test)]
                     floods: self.floods.clone(),
                     #[cfg(feature = "controller")]
