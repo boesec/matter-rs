@@ -204,12 +204,16 @@ entered and whenever a page is opened.
 - **State:** whether the controller runs and, if not, why; how many nodes it holds and may
   hold, by state; its fabric, its trust roots and the attestation findings it accepts; and what
   went wrong with the ledger or with its stored state. Refreshed every five seconds.
-- **Nodes:** id, label, state, and whether what is known of a node is current or the last
-  known. "Show" opens a node with its endpoints, device types, clusters and the last value of
-  every attribute. Clusters, attributes and device types are shown by their ids as Matter
-  writes them (`0x0006`), and a value as the API gives it (see
-  [the API](mgmt-api.md#the-controller)): text in quotes, octets and structures as JSON. An
-  attribute the device has not reported is "not reported", which is not the same as `null`.
+- **Nodes:** id, label, state, and whether what is known of a node is current or the last known.
+  With the token given, the column "Firmware" says what there is for each node: up to date, an
+  update, a newer version that cannot be installed, an update in progress, no information, not
+  known yet. "No information" means that nobody who was asked knows the product, not that it is
+  up to date. "Look for firmware updates now" asks for all nodes. "Show" opens a node with its
+  endpoints, device types, clusters and the last value of every attribute. Clusters, attributes
+  and device types are shown by their ids as Matter writes them (`0x0006`), and a value as the
+  API gives it (see [the API](mgmt-api.md#the-controller)): text in quotes, octets and structures
+  as JSON. An attribute the device has not reported is "not reported", which is not the same as
+  `null`.
 - **Label:** sets or clears the controller's own name of the node.
 - **Remove** asks first. Then it says what became of the controller's fabric on the device:
   dropped, or possibly still there because the device could not be told, in which case it has
@@ -239,6 +243,18 @@ entered and whenever a page is opened.
     [log](controller.md#showing-nodes-to-the-outside) of the service explains. "Not known yet"
     is what the page says until the service knows, for example while the device has not
     reported its values.
+- **Firmware** of the node: what it runs, what was found and where (the ledger, or a file of the
+  folder), its size and release notes, or why a newer version cannot be installed. See [the
+  controller guide](controller.md#firmware-updates).
+  - "Install this update…" asks first. The question names the device, the installed and the new version and
+    says that going back is usually not possible. It is about the version it names: when another
+    one was found meanwhile, the service refuses the request and the page says so.
+  - While an update runs the page shows its step and progress and offers to cancel it. The update
+    goes on when the page is left. How the last one ended stays readable.
+  - "Look for updates now" asks for this node.
+  - The address of release notes comes from the vendor. It is a link only when it is an `http` or
+    `https` address without credentials, and is shown as text otherwise. The link opens a new
+    page that does not learn where it was opened.
 - **Share with another ecosystem:** "Open a window" opens a commissioning window on the device
   for 15 minutes, or for 3 to 15 as chosen, and shows its code as digits and as a QR code with
   the time left. The code is made for this window and the service gives it out once, so the

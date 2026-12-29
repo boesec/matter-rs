@@ -908,7 +908,8 @@ line at `info` that names the device and nothing of the command.
 For the [nodes of the controller](#6-the-devices-of-the-controller): a `set` that is not
 carried out, a retained one included, at `warn` with its topic and the reason; a leftover item
 that is deleted at `info` with its topic; everything that is published at `debug`. No value of a
-node is logged above `debug`.
+node is logged above `debug`. An installation of a [firmware update](#64-firmware-updates)
+counts as such a `set`: refused at once or failed at its end, it is one line at `warn`.
 
 ## 5. Importing the devices of Zigbee2MQTT
 
@@ -1291,7 +1292,9 @@ one switch for all of them, `mirror_nodes` (on by default); in bridge mode it ha
 | `<name>/status/nodes/<node>/<endpoint>/<item>` | yes | status object with the item's value | A value of a part of the device, as the device reported it |
 | `<name>/status/nodes/<node>/<endpoint>/<reading>` | yes | status object with an integer or `null` | What the endpoint measures of its electricity: `power`, `voltage`, `current`, `energy_imported`, `energy_exported`; see [Power and energy](#61-power-and-energy) |
 | `<name>/status/nodes/<node>/<endpoint>/action` | **no** | status object with a word | What a button did: `press`, `multi-press-<n>`, `long-press`, `long-release` |
+| `<name>/status/nodes/<node>/update` | yes | status object with a structure | What firmware the device runs, what was found for it, and what became of the last update; see [Firmware updates](#64-firmware-updates) |
 | `<name>/set/nodes/<node>/<endpoint>/<item>` | – | the value, plain or `{ "val": ... }` | Asks the device for that value |
+| `<name>/set/nodes/<node>/update` | – | the number of a version, plain or `{ "val": ... }` | Installs that version, if it is the one that was found for the device |
 
 - `<node>` is the node's topic name: one topic level, made from the node's label when it is
   commissioned (`Hall lamp` becomes `hall_lamp`, with the node id appended when another node has that name; `node-<id>` without a label), or given by the
@@ -1449,6 +1452,9 @@ entity of the part when it is one:
 | `current` | `current` | `measurement` | A |
 | `energy_imported`, `energy_exported` | `energy` | `total_increasing` | kWh |
 
+A device that takes updates over Matter adds one `update` entity named `Firmware` (class
+`firmware`, id `<device id>_update`), described in [Firmware updates](#64-firmware-updates).
+
 The sensors are named `Power`, `Voltage`, `Current`, `Energy` and `Energy exported`, after
 the label of the endpoint where it has one. Their ids are
 `<device id>_e<endpoint>_<reading>`. The entities a node had before it was announced with
@@ -1457,7 +1463,8 @@ readings keep their ids: a plug stays the same switch. An energy is announced as
 Assistant then takes as a new start.
 
 The topics keep the units of the items; the messages convert them in templates. Every entity
-is available when `<name>/connected` is not `0` and the node's `reachable` is `true`. Hue,
+is available when `<name>/connected` is not `0` and the node's `reachable` is `true`; the
+firmware entity has a rule of its own. Hue,
 saturation and the colour coordinates of a colour light are not announced: Home Assistant
 takes a colour as one value on one topic, and the items are separate. A node whose `set` is
 switched off is announced like any other; its commands are then refused as described above.
@@ -1507,6 +1514,88 @@ did is seen where it is true, at the members:
 Whether every member device has the group (and so hears it) is state of the controller, shown
 by `matter-rs groups show` and the management API, not on the broker.
 
+### 6.4 Firmware updates
+
+The controller looks for [firmware updates](controller.md#firmware-updates) of its devices. What
+it knows about a mirrored node is published on one retained topic, and an update that was found
+can be started with one `set`:
+
+| Topic | Retained | Payload |
+|---|---|---|
+| `<name>/status/nodes/<node>/update` | yes | status object whose `val` is the structure below |
+| `<name>/set/nodes/<node>/update` | **no** | the number of the version to install: `6650` or `{ "val": 6650 }`, also as a string of digits |
+
+> **Whoever may write to `<name>/set/nodes/<node>/update` on the broker can start an update that
+> was found for the device.** Nobody asks again. To rule it out, switch the node's `set` off
+> (`matter-rs nodes expose <node> --set off`), which also stops the other commands over MQTT, or
+> allow writing to `<name>/set/nodes/+/update` to nobody in the broker's access rules. What can be
+> installed that way is decided by the service alone: only the one version it found itself, from
+> the ledger or from the operator's folder.
+
+```
+matter/status/nodes/hall_lamp/update  {"val":{
+  "installed":{"version":6600,"version_string":"1.8.0"},
+  "availability":"available",
+  "found":{"version":6650,"version_string":"1.8.5","source":"ledger","size":761856,
+           "release_notes":"https://example.org/notes"},
+  "newer":null,"error":null,"in_progress":null,"last":null},"ts":1798365600000,"lc":1798365600000}
+```
+
+| Member | Meaning |
+|---|---|
+| `installed` | What the device says it runs: `version`, the number versions are compared by, and `version_string`, the vendor's name for it or `null`. `null` when the device has not said it |
+| `availability` | `available` (`found` can be installed), `up-to-date`, `newer-without-file` (`newer` says which version and why it cannot be installed), `no-information` (nobody who was asked knows the product: **not** the same as up to date), `unknown` (the device or a ledger has not answered yet) |
+| `found` | The version that can be installed: `version`, `version_string`, `source` (`ledger` or `folder`), `size` in bytes, `release_notes` (an `http` or `https` address, else `null`); or `null` |
+| `newer` | `version` and `reason` of a newer version that cannot be installed, or `null` |
+| `error` | What went wrong when a ledger was asked last, or `null` |
+| `in_progress` | The update that is running: `version`, `source`, `step`, `percent` of the step (`null` when it cannot be told), `started`; or `null` |
+| `last` | How the last update of the device ended: `version`, `source`, `from_version`, `started`, `ended`, `end` (`updated`, or a name for why not) and `message`; or `null` |
+
+Times are milliseconds since 1970. A member that has no value is `null`, never left out. A
+reader should ignore members it does not know. While an update runs the item changes with every
+step and every whole percent. `version_string`, `release_notes`, `reason` and `message` contain
+text of the vendor or the ledger: show it as text. Which file of the operator's folder an update
+comes from is in the command line and the management API only.
+
+A device that takes no updates over Matter has no such topic, and neither has one whose
+structure the controller does not know yet.
+
+**The `set`** goes the same way as `matter-rs nodes update install` and the management API:
+
+- It names the version, and it is refused unless that is the version found for the node at that
+  moment. An old message, or an automation that still names the version before, installs nothing.
+- It carries nothing else. An address, a path, a file name or a word like `install` is refused
+  as a payload that is no version. There is no "install whatever is newest".
+- A **retained** message is ignored with a warning like every retained `set`. (A broker marks a
+  message as retained only for whoever subscribes later; the instance that is connected when
+  it is sent takes it as a live one, and ignores it after the next connect.)
+- It follows the node's `set` switch.
+- One update runs at a time. A second one is refused, for whatever node; nothing is queued.
+- Why an installation was not carried out is logged at `warn` like for every `set` (`the set on
+  <topic> was not carried out: <reason>`), a refusal at once and a failure when the update has
+  ended. An update that began and failed is in `last` as well.
+
+Looking for updates now and cancelling an update are not possible over MQTT: use the command
+line, the management API or the web UI.
+
+**Home Assistant.** With `ha_discovery = true` the message of the node has an [`update`
+entity](https://www.home-assistant.io/integrations/update.mqtt/) named `Firmware`, with the
+installed and the found version, the progress and the address of the release notes.
+
+- **The button installs what is shown.** Home Assistant sends a fixed text when "Install" is
+  pressed (`payload_install`). The instance writes the number of the found version there, and
+  publishes the discovery message again whenever another version is found. A dashboard or an
+  automation that still has the older message sends the older number, which is refused.
+- **There is a button only when there is something to install** and the node takes `set`
+  messages. A newer version without a file is shown without one.
+- **The entity is unavailable when nobody knows** (`no-information`, `unknown`): Home Assistant
+  has only "up to date" and "update available", and the first would be a claim nobody made. It is
+  available while the device itself is unreachable, since what was found still holds then.
+- Versions are shown as `<version_string> (<version>)`, so that two builds with the same name
+  can be told apart.
+- "Update all" in Home Assistant starts one update; the others are refused while it runs and
+  have to be started afterwards.
+
 ## Deviations from the specification
 
 | Specification | matter-rs | Reason |
@@ -1532,4 +1621,6 @@ by `matter-rs groups show` and the management API, not on the broker.
 | Section 8, units in the interface description | the items keep the units of the Matter clusters (hundredths of a degree, levels 1 to 254; mW, mV, mA and mWh for the readings of a meter); the discovery messages convert them in templates to the usual ones (W, V, A, kWh) | The same item reads the same whether a device is controlled here or mapped from another source. |
 | Section 3.3, a rejected or failed `set` is logged at `warn` with its topic and payload | for a `set` of a node (`<name>/set/nodes/...`) the warning names the topic and the reason, not the payload | The values of devices do not belong in the log an operator keeps. The raw message is in the `debug` log (see [section 4](#4-logging)). |
 | Section 3.3, every `set` topic has a status topic that answers it | the `set` topics of a group (`<name>/set/groups/<group>/...`) have no status topic | A message for a group is answered by nobody and a group has no state of its own; the state is that of each member and is published there ([section 6.3](#63-groups)). A status of the group would be a value the instance made up. |
+| Section 3.3, a `set` carries a value of the item's type and is answered by its status | `<name>/set/nodes/<node>/update` takes the number of a version, while `<name>/status/nodes/<node>/update` is a structure | The request is "install this version", and naming the version keeps an old or repeated message from installing something else. The status answers it with `in_progress`, `installed` and `last`. |
+| Section 8, availability in the interface description | the firmware entity is unavailable when it is not known whether there is an update, and does not follow the node's `reachable` | Home Assistant would show "up to date" otherwise, which nobody said. |
 | Section 8, each device of a bridging adapter is linked to the bridge's device with `via_device` | the devices of the nodes have no `via_device` | The instance announces no device of its own that they could point to. |

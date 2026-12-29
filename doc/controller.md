@@ -857,7 +857,7 @@ of them but the topic name.
 |---|---|---|---|
 | Topic name | made from the label: `Hall lamp` becomes `hall_lamp`; `node-<id>` without a label | `--topic <name>` | The name of the node in MQTT topics: one topic level of up to 64 bytes without `/`, `+`, `#`, unique among the nodes. A new label does not change it |
 | Mirrored | on | `--mirror on\|off` (`--no-mirror` at the commissioning) | Whether the MQTT adapters show the node |
-| `set` | on | `--set on\|off` (`--read-only` at the commissioning) | Whether `set` messages for the node are carried out. Concerns MQTT only |
+| `set` | on | `--set on\|off` (`--read-only` at the commissioning) | Whether `set` messages for the node are carried out, the one that installs a [firmware update](#firmware-updates) included. Concerns MQTT only |
 | Bridged on | nothing | `--bridge all\|none\|<endpoints>` (`--bridge-all` at the commissioning) | Which parts are offered to the ecosystems the node is paired with: all, also parts the device gets later, or the listed endpoints |
 
 ```sh
@@ -1232,7 +1232,18 @@ matter-rs nodes update cancel 2                  # end the update of node 2
 `install` prints the steps as they happen and ends with exit code `0` when the device runs the
 new version, `1` otherwise; `--no-wait` only starts the update. Interrupting the command does
 not cancel the update, `cancel` does. The same functions are in the management API
-([`/controller/updates` and `/controller/nodes/{node}/update`](mgmt-api.md#the-controller)).
+([`/controller/updates` and `/controller/nodes/{node}/update`](mgmt-api.md#the-controller)) and on
+the [controller page](ui.md#the-controller-page) of the web UI.
+
+**Over MQTT** the state of every mirrored node is published, and an update that was found can be
+started, also from the `update` entity of Home Assistant
+([the MQTT contract](mqtt.md#64-firmware-updates)). Know what that means: **whoever may write to
+the broker can start an update that was found**, without being asked again. They cannot choose
+what is installed: only the version the service itself found is accepted, and no address or file
+is ever taken from MQTT. If that is too much for your broker, switch `set` off for the node
+(`matter-rs nodes expose 2 --set off`, which also stops its other commands over MQTT) or forbid
+writing to `<name>/set/nodes/+/update` in the broker's access rules. Checking and cancelling are
+not possible over MQTT.
 
 ### Where updates come from
 
