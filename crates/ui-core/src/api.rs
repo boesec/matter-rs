@@ -325,6 +325,41 @@ impl Request {
         Self::new(Method::Delete, &format!("/controller/nodes/{node}"))
     }
 
+    /// `GET /controller/updates`: the firmware of every node.
+    #[must_use]
+    pub fn updates() -> Self {
+        Self::new(Method::Get, "/controller/updates")
+    }
+
+    /// `POST /controller/updates/check`: looks for updates now, for `node` or for every node.
+    /// The answer is that node, or all of them.
+    #[must_use]
+    pub fn check_updates(node: Option<u64>) -> Self {
+        let body = node.map_or_else(|| json!({}), |node| json!({ "node": node }));
+        Self::new(Method::Post, "/controller/updates/check").with_json(&body)
+    }
+
+    /// `GET /controller/nodes/{node}/update`: the firmware of a node.
+    #[must_use]
+    pub fn update(node: u64) -> Self {
+        Self::new(Method::Get, &format!("/controller/nodes/{node}/update"))
+    }
+
+    /// `POST /controller/nodes/{node}/update`: installs `version`, which the user has
+    /// confirmed; [`Firmware::confirmed`] makes it.
+    ///
+    /// [`Firmware::confirmed`]: crate::controller::Firmware::confirmed
+    pub(crate) fn install_update(node: u64, version: u64) -> Self {
+        Self::new(Method::Post, &format!("/controller/nodes/{node}/update"))
+            .with_json(&json!({ "version": version }))
+    }
+
+    /// `DELETE /controller/nodes/{node}/update`: cancels the update in progress.
+    #[must_use]
+    pub fn cancel_update(node: u64) -> Self {
+        Self::new(Method::Delete, &format!("/controller/nodes/{node}/update"))
+    }
+
     /// `POST /controller/nodes/{node}/window`: opens a commissioning window on the device for
     /// `minutes`. The answer carries its code, this once.
     #[must_use]

@@ -359,6 +359,31 @@ fn the_code_of_a_window_is_drawn_and_goes_nowhere_else() {
 }
 
 #[test]
+fn a_link_out_of_the_page_is_checked_and_tells_the_other_side_nothing() {
+    // The only addresses that come from outside are those of release notes. They are drawn in
+    // one place, from what `web_link` lets through, and opened without a way back.
+    let mut outside = 0;
+    for (path, text) in &application_sources() {
+        for link in text.split("href=").skip(1) {
+            if link.starts_with("target.fragment()") {
+                continue;
+            }
+            outside += 1;
+            assert!(path.ends_with("pages/updates.rs"), "{}", path.display());
+            assert!(
+                link.starts_with("link.to_owned() target=\"_blank\" rel=\"noopener noreferrer\""),
+                "{link}"
+            );
+            assert!(text.contains("match words::web_link(address) {\n        Some(link) =>"));
+        }
+        for forbidden in ["window().open", "open_with_url"] {
+            assert!(!text.contains(forbidden), "{}: {forbidden}", path.display());
+        }
+    }
+    assert_eq!(outside, 1);
+}
+
+#[test]
 fn text_is_never_drawn_as_markup() {
     for (path, text) in &application_sources() {
         for forbidden in ["inner_html", "set_inner", "outer_html", "insert_adjacent"] {

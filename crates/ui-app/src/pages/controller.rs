@@ -16,13 +16,14 @@ use leptos::task::spawn_local;
 use matter_rs_ui_core::api::{DeviceCode, Failure, Request};
 use matter_rs_ui_core::controller::{
     Attribute, Board, Commissioning, Controller, Discovery, Endpoint, JoinNetwork, NewNode,
-    NodeDetail, NodeSummary, Nodes, Over, Presence, Removal, words,
+    NodeDetail, NodeSummary, NodeUpdates, Nodes, Over, Presence, Removal, words,
 };
 use matter_rs_ui_core::text::{Tone, utc, visible};
 
 use super::exposure::ExposureView;
 use super::radios::{BluetoothView, PlaceField, Radios, ThreadView, place, take};
 use super::sharing::{AdminsView, WindowView};
+use super::updates::{CheckAllView, FirmwareView, firmware_cell};
 use super::{Badge, Loaded, REFRESH, keep_current};
 use crate::session::Session;
 
@@ -229,6 +230,32 @@ fn NodesView(
         Request::controller_nodes()
     });
     let shown = Memo::new(move |_| nodes.get());
+    // The firmware is served with the token only. The cells have it by themselves, so that a
+    // progress does not draw the list again.
+    let updates: Loaded<NodeUpdates> = RwSignal::new(None);
+    let load = move || {
+        if has_token.get_untracked() {
+            spawn_local(async move {
+                let answer = session.call(Request::updates()).await;
+                updates.set(Some(answer));
+            });
+        } else {
+            updates.set(None);
+        }
+    };
+    Effect::new(move |_| {
+        session.token.track();
+        has_token.track();
+        changed.track();
+        load();
+    });
+    let timer = set_interval_with_handle(load, REFRESH);
+    on_cleanup(move || {
+        if let Ok(timer) = timer {
+            timer.clear();
+        }
+    });
+    let updates_shown = Memo::new(move |_| updates.get());
 
     view! {
         <section>
@@ -247,7 +274,7 @@ fn NodesView(
                 Some(Ok(Nodes { nodes: Some(nodes) })) => {
                     let rows = nodes
                         .into_iter()
-                        .map(|node| node_row(node, selected, removed, has_token))
+                        .map(|node| node_row(node, selected, removed, has_token, updates_shown))
                         .collect_view();
                     view! {
                         <div class="scroll">
@@ -260,12 +287,14 @@ fn NodesView(
                                         <th>"Known values"</th>
                                         <th>"Endpoints"</th>
                                         <th>"Attributes"</th>
+                                        <th>"Firmware"</th>
                                         <th></th>
                                     </tr>
                                 </thead>
                                 <tbody>{rows}</tbody>
                             </table>
                         </div>
+                        <CheckAllView updates has_token />
                     }
                         .into_any()
                 }
@@ -279,7 +308,9 @@ fn node_row(
     selected: RwSignal<Option<u64>>,
     removed: Outcome,
     has_token: Memo<bool>,
+    updates: Memo<Option<Result<NodeUpdates, Failure>>>,
 ) -> impl IntoView {
+    let id = node.node;
     let (state, state_tone) = words::node_state(node.state.as_deref());
     let (freshness, freshness_tone) = words::freshness(node.freshness.as_deref());
     let show = node.node.map(|id| {
@@ -305,6 +336,7 @@ fn node_row(
             <td class="whole"><Badge text=freshness tone=freshness_tone /></td>
             <td>{words::number(node.endpoints)}</td>
             <td>{words::number(node.attributes)}</td>
+            <td class="whole">{move || updates.with(|updates| firmware_cell(id, updates.as_ref()))}</td>
             <td>{show}</td>
         </tr>
     }
@@ -458,6 +490,7 @@ fn NodeView(
                     </div>
                 </div>
             </Show>
+            <FirmwareView node has_token />
             <ExposureView node has_token changed leaving=busy />
             <WindowView node has_token changed=shared />
             <AdminsView node has_token changed=shared />
