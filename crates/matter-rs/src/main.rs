@@ -1809,6 +1809,55 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "role-controller")]
+    #[test]
+    fn an_installation_names_its_node_and_its_version() {
+        use clap::Parser as _;
+
+        let update = |arguments: &[&str]| {
+            let line = ["matter-rs", "nodes", "update"].iter().chain(arguments);
+            Cli::try_parse_from(line).map(|cli| match cli.command {
+                super::Command::Nodes {
+                    command: super::NodesCommand::Update { command },
+                    ..
+                } => command,
+                _ => panic!("no update"),
+            })
+        };
+        assert!(matches!(
+            update(&["install", "5", "--version", "6650"]),
+            Ok(super::NodeUpdateCommand::Install {
+                node: 5,
+                version: 6650,
+                no_wait: false
+            })
+        ));
+        // Never "the newest" and never "every node".
+        assert!(update(&["install", "5"]).is_err());
+        assert!(update(&["install", "--version", "6650"]).is_err());
+        assert!(update(&["install", "5", "--version", "latest"]).is_err());
+        assert!(matches!(
+            update(&["check"]),
+            Ok(super::NodeUpdateCommand::Check { node: None })
+        ));
+        assert!(matches!(
+            update(&["check", "5"]),
+            Ok(super::NodeUpdateCommand::Check { node: Some(5) })
+        ));
+        assert!(matches!(
+            update(&["list"]),
+            Ok(super::NodeUpdateCommand::List)
+        ));
+        assert!(matches!(
+            update(&["status", "5"]),
+            Ok(super::NodeUpdateCommand::Status { node: 5 })
+        ));
+        assert!(matches!(
+            update(&["cancel", "5"]),
+            Ok(super::NodeUpdateCommand::Cancel { node: 5 })
+        ));
+    }
+
     #[test]
     fn enabled_features_match_cfg() {
         let features = enabled_features();

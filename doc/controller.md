@@ -18,6 +18,9 @@ Bluetooth, which is how a new Wi-Fi device gets its network: see [Bluetooth](#bl
 What it does not do: Thread devices are not given their network, and devices that sleep (ICD)
 are not supported.
 
+It looks for firmware updates of its devices and installs one when it is asked to: see
+[Firmware updates](#firmware-updates).
+
 A device can have several controllers at once. The controller joins a device that another
 ecosystem already has, lets another ecosystem join a device of its own, and shows and removes
 the other administrators of a device: see
@@ -105,6 +108,11 @@ The commands talk to the running service. Run them as the user of the service or
 | `matter-rs nodes window close <node>` | Closes the commissioning window that is open on the device |
 | `matter-rs nodes admins list <node>` | The administrators the device has now, this controller among them |
 | `matter-rs nodes admins remove <node> <index>` | Removes another administrator from the device after a confirmation; `--yes` skips the question |
+| `matter-rs nodes update list` | What every node runs, the firmware update that was found for it and where, and what the ledger and the folder of update files gave ([Firmware updates](#firmware-updates)) |
+| `matter-rs nodes update check [node]` | Asks the ledger and reads the folder now, for one node or for all; installs nothing |
+| `matter-rs nodes update status <node>` | The update of one node: what was found, what is in progress, how the last one ended |
+| `matter-rs nodes update install <node> --version <number>` | Installs the update that was found, and only that version; follows it to its end unless `--no-wait` is given |
+| `matter-rs nodes update cancel <node>` | Cancels the update of the node, as long as the device was not told to apply it |
 | `matter-rs nodes radio open` | Lets a machine lend its Bluetooth radio and prints the address to start `matter-ble-proxy` with on it, once; `--minutes` says for how long machines are let in (default 15, 1 to 60) ([A radio on another machine](#a-radio-on-another-machine)) |
 | `matter-rs nodes radio close` | Lets no machine in any more and disconnects those that lend their radio |
 
@@ -1206,6 +1214,130 @@ Windows and administrators are operated on the command line, through the managem
 the [controller page](ui.md#the-controller-page) of the web UI; there is no MQTT topic for
 either.
 
+## Firmware updates
+
+The controller can give a device it controls a new firmware over Matter (OTA). It looks for
+updates by itself and **never installs one by itself**: an update is installed when you ask for
+it, for one device and one version. While a device applies an update it is gone from the
+network for a short time, and going back to the old version is usually not possible.
+
+```sh
+matter-rs nodes update list                      # what every node runs, and what was found
+matter-rs nodes update check                     # ask the ledger and read the folder now
+matter-rs nodes update status 2                  # one node: found, in progress, the last result
+matter-rs nodes update install 2 --version 6650  # install exactly this version on node 2
+matter-rs nodes update cancel 2                  # end the update of node 2
+```
+
+`install` prints the steps as they happen and ends with exit code `0` when the device runs the
+new version, `1` otherwise; `--no-wait` only starts the update. Interrupting the command does
+not cancel the update, `cancel` does. The same functions are in the management API
+([`/controller/updates` and `/controller/nodes/{node}/update`](mgmt-api.md#the-controller)).
+
+### Where updates come from
+
+| Source | What it is | Needs the internet |
+|---|---|---|
+| The ledger | The Distributed Compliance Ledger of the CSA. A vendor may enter the software versions of a product there, and for each an update file: its address, size and digest | yes |
+| The folder | `controller.updates.dir`: a folder of update files (`*.ota`, the Matter OTA image format) that you fill yourself, for example with a file from a vendor's site or of your own development device | no |
+
+```toml
+[controller.updates]
+# check = true                    # ask the ledger; `false` never asks it and downloads nothing
+# refresh = "24h"                 # how often it is asked again
+dir = "/var/lib/matter-rs-updates"  # your own update files; optional
+# max_image_size = 256            # megabytes; a larger file is not offered
+# max_cache_size = 512            # megabytes for the service's own copies while installing
+```
+
+The [configuration reference](config.md) has every key. Changing one takes a restart.
+
+- **The folder.** Each file says in its header which vendor, product and version it is for, and
+  which versions it can be applied to; the name of the file does not matter beyond the ending
+  `.ota`. A file that cannot be read, or is larger than `max_image_size`, is named in
+  `update list` with the reason and skipped; the others are used. A file that is added is found
+  within a minute and by every `list`, `status`, `check` and `install`, without a restart. The
+  service only reads the folder: it never changes or deletes a file of yours, so the user of
+  the service needs no more than read access.
+- **Both have the same version:** the file of the folder is used, and nothing is downloaded.
+  Otherwise the higher version wins. `update list` and `update status` show the source of what
+  was found.
+- **Which version is found.** The highest one that is newer than what the device runs, that
+  the vendor has not withdrawn, that can be applied to the version the device runs, and that
+  has a usable file. The ledger's newest entry is not always that one: where it has no file or
+  does not apply yet, an older one that does is found, and after installing it the next one.
+- **What the answers mean.** `up to date`: the ledger lists the product and nothing newer.
+  `no information`: the ledger has no entry for the product, or it is not asked, and the folder
+  has nothing newer. **That does not mean the device is current**, only that nobody here knows.
+  `<version> is listed, no file`: the vendor entered a newer version without a file that can be
+  used, and `update status` says what is missing; such a device gets its updates through the
+  vendor's app. `takes no updates`: the device does not have the Matter update function.
+- **A ledger that cannot be asked** is shown as that, with the reason, and what was known
+  before stays; the service tries again after 15 minutes. What the ledger said is not kept
+  across a restart: the service asks again when it starts.
+
+### What is contacted on the internet, and when
+
+| Who | When | What is sent |
+|---|---|---|
+| The ledger, `https://on.dcl.csa-iot.org` (and `https://on.test-net.dcl.csa-iot.org` only with `testnet = true`) | When the service starts, once per `refresh`, within a minute after a device of a new product was commissioned, and with `update check` | Requests that name a vendor id, a product id and a software version. Nothing of the installation, no account, no identifier of a device |
+| The address of the update file that the ledger states, a server of the vendor | Only after `update install`, for that one file | A plain download request |
+
+With `check = false` neither happens; the folder works as before. All of it is HTTPS with the
+root certificates of the system; a redirect never leaves HTTPS, an answer has a size
+limit and a time limit, and a file is given up when it grows past the size the ledger states.
+(`ledger_url` names a stand-in ledger for tests, which may be plain HTTP on the loopback
+interface only. Whoever answers there decides which files are offered to your devices.)
+
+### What an installation does
+
+1. The request names a node and a version. It is refused unless that version is what was found
+   for the node at that moment (`update_not_found`).
+2. The file is copied from the folder, or downloaded, into a folder of the service's own in the
+   state directory (`update-image.cache/`, readable by the user of the service only). Nothing
+   of an address or a file name becomes part of a path there. The copy must have exactly the
+   size, and for a file of the ledger the digest, that was stated; its header must name the
+   vendor, the product and the version that were asked for, and its content must match the
+   digest in the header. Otherwise the update ends there and the device is never told.
+3. The device is told that there is an update, asks for it, fetches the file from the service
+   and applies it. The controller waits until the device is back and reports the new version.
+4. The copy is deleted, however the update ended. What an update left behind when the service
+   was killed is deleted at the next start.
+
+**One update at a time.** While one is in progress, a further installation is refused
+(`update_in_progress`), for the same node or another; nothing is queued, so nothing is
+installed minutes after you confirmed something else. `cancel` ends an update while its file is
+downloaded or sent; once the device was told to apply it, it cannot be taken back.
+
+**The result stays readable.** `update status` shows how the last update of a node ended
+(`updated`, or a name for why not, with a sentence), until the node is removed; it is kept
+across restarts. **When the service stops during an update**, the update is not resumed: after
+the start it is shown as `interrupted`, with the version the device runs now, which tells
+whether the device had already taken it. It can be asked for again.
+
+### Which devices get updates this way
+
+Entering update files in the ledger is up to each vendor, and many do not. A sample of the
+public ledger from December 2026, looking at the newest software version of each product:
+
+| Vendor | Products looked at | Newest version has an update file |
+|---|---|---|
+| IKEA | 8 | 2 |
+| Eve | 8 | 3 |
+| TP-Link (the plugs Tapo P100M and P110M) | 11 | 0 |
+| Signify (Philips Hue) | 8 | 0 |
+| Aqara | 8 | none of them lists a software version at all |
+
+A device whose vendor enters no files is updated through the vendor's app or hub as before, or
+from the folder when the vendor publishes the file elsewhere.
+
+**Thread devices.** An update is a long transfer to the device, through the border router of
+its Thread network. Home Assistant
+[documents](https://www.home-assistant.io/integrations/matter/) that updates of Thread devices
+fail behind Apple border routers (HomePod, Apple TV); expect the same here, since the transfer
+is the same. A border router of another make, or the
+[Thread radio of this machine](#a-thread-radio-of-this-machine), does not have that limit.
+
 ## Device attestation
 
 Before a device is commissioned it proves its origin with a certificate chain up to the root
@@ -1305,6 +1437,8 @@ state:
 | `controller/node-ids/next` | The next node id |
 | `controller/groups/state` | The groups: names, members, what every device was given, and **the keys of the groups** (feature `groups`) |
 | `controller/thread/networks` | **The datasets of the Thread networks**, with their network keys (feature `thread`) |
+| `service/controller-updates` | The firmware update in progress and the last result per node |
+| `update-image.cache/` | The copy of the update file that is being installed; empty otherwise, not part of a backup |
 | `paa-roots.cache/` | The cached root certificates of the ledger; can be fetched again |
 | `control.sock` | The control socket; not part of a backup |
 
