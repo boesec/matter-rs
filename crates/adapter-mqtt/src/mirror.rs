@@ -18,10 +18,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
-use matter_rs_adapter_api::AdapterContext;
 use matter_rs_adapter_api::controlled::{
-    ControlledChange, ControlledChanges, ControlledDevices, ControlledState,
+    ControlledChange, ControlledChanges, ControlledDevices, ControlledState, SetError,
 };
+use matter_rs_adapter_api::{AdapterContext, BoxFuture};
 use matter_rs_bridge::Attribute;
 use matter_rs_engine::NodeId;
 use rumqttc::{AsyncClient, QoS};
@@ -88,6 +88,10 @@ pub(crate) struct Mirror {
     /// changed, each once.
     dirty: VecDeque<String>,
     queued: HashSet<String>,
+    /// The discovery topics among them. They wait until every status is sent: the message
+    /// of a node says which version its update button installs, and nobody is to press it
+    /// while the broker still shows the version before.
+    dirty_discovery: VecDeque<String>,
     /// Actions of buttons that are not sent yet: topic and payload.
     actions: VecDeque<(String, String)>,
     sweep: Sweep,
@@ -118,6 +122,7 @@ impl Mirror {
             retained: HashMap::new(),
             dirty: VecDeque::new(),
             queued: HashSet::new(),
+            dirty_discovery: VecDeque::new(),
             actions: VecDeque::new(),
             sweep: Sweep::Waiting,
             subscribe_set: false,
@@ -200,6 +205,13 @@ impl Mirror {
                 state.reachable = reachable;
                 self.refresh(node);
             }
+            ControlledChange::Update { node, update } => {
+                let Some(state) = self.nodes.get_mut(&node) else {
+                    return;
+                };
+                state.update = update;
+                self.refresh(node);
+            }
             ControlledChange::Event {
                 node,
                 endpoint,
@@ -278,7 +290,9 @@ impl Mirror {
                     json_payloads: self.json_payloads,
                     version: env!("CARGO_PKG_VERSION"),
                 };
-                if let Some(document) = discovery::document(instance, &state.device) {
+                if let Some(document) =
+                    discovery::document(instance, &state.device, state.update.as_deref())
+                {
                     let topic = discovery::config_topic(&self.ha_prefix, &self.name, node);
                     wanted.push((topic, document, false));
                 }
@@ -352,6 +366,14 @@ impl Mirror {
         // Without a connection nothing waits: the next one sends the whole picture and
         // cleans up behind it.
         if self.connected && self.queued.insert(topic.clone()) {
+            self.enqueue(topic);
+        }
+    }
+
+    fn enqueue(&mut self, topic: String) {
+        if discovery::own_device(&self.ha_prefix, &self.name, &topic).is_some() {
+            self.dirty_discovery.push_back(topic);
+        } else {
             self.dirty.push_back(topic);
         }
     }
@@ -385,7 +407,11 @@ impl Mirror {
         let mut topics: Vec<String> = self.retained.keys().cloned().collect();
         topics.sort_unstable();
         self.queued = topics.iter().cloned().collect();
-        self.dirty = topics.into();
+        self.dirty.clear();
+        self.dirty_discovery.clear();
+        for topic in topics {
+            self.enqueue(topic);
+        }
         self.sweep = Sweep::Waiting;
         self.subscribe_set = self.shown;
     }
@@ -394,6 +420,7 @@ impl Mirror {
     pub(crate) fn on_lost(&mut self) {
         self.connected = false;
         self.dirty.clear();
+        self.dirty_discovery.clear();
         self.queued.clear();
         self.actions.clear();
         self.sweep = Sweep::Waiting;
@@ -445,7 +472,7 @@ impl Mirror {
             log::debug!("{}: mqtt > {topic} {text}", self.label);
             self.actions.pop_front();
         }
-        while let Some(topic) = self.dirty.front() {
+        while let Some(topic) = self.dirty.front().or(self.dirty_discovery.front()) {
             // A topic the picture lacks is deleted: an empty retained message.
             let text = self
                 .retained
@@ -459,7 +486,10 @@ impl Mirror {
             }
             log::debug!("{}: mqtt > {topic} {text}", self.label);
             self.queued.remove(topic);
-            self.dirty.pop_front();
+            // The statuses go first, as they were looked at.
+            if self.dirty.pop_front().is_none() {
+                self.dirty_discovery.pop_front();
+            }
         }
     }
 
@@ -557,6 +587,12 @@ impl Mirror {
         // adapter. It says that the message for the group was sent: what the members did
         // arrives as the values they report.
         let answer = self.devices.group_set(set.group, request);
+        self.report(topic, answer);
+    }
+
+    /// Awaits the answer to a `set` beside the adapter, which serves everything else
+    /// meanwhile, and logs why it was not carried out when it was not.
+    fn report(&self, topic: &str, answer: BoxFuture<'static, Result<(), SetError>>) {
         let label = self.label.clone();
         let topic = topic.to_owned();
         tokio::spawn(async move {
@@ -582,6 +618,20 @@ impl Mirror {
                 self.label
             );
         };
+        if let Some(node) = nodes::update_topic(rest) {
+            let version = match nodes::version_of(bytes) {
+                Ok(version) => version,
+                Err(reason) => return refuse(&reason),
+            };
+            let Some(node) = self.by_topic.get(node) else {
+                return refuse(&"no node has this topic name");
+            };
+            // The host installs this version if it is the one found for the node now. The
+            // answer is there when the update has ended.
+            let answer = self.devices.install_update(*node, version);
+            self.report(topic, answer);
+            return;
+        }
         let set = match nodes::parse_set_topic(rest) {
             Ok(set) => set,
             Err(reason) => return refuse(&reason),
@@ -603,12 +653,6 @@ impl Mirror {
         // Queued here, so the sets of a node go out in the order they arrived; the answer
         // is awaited beside the adapter, which serves the other nodes meanwhile.
         let answer = self.devices.set(state.device.node, set.endpoint, &request);
-        let label = self.label.clone();
-        let topic = topic.to_owned();
-        tokio::spawn(async move {
-            if let Err(error) = answer.await {
-                log::warn!("{label}: the set on {topic} was not carried out: {error}");
-            }
-        });
+        self.report(topic, answer);
     }
 }

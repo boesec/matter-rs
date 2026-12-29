@@ -1,0 +1,58 @@
+{
+  "device": {
+    "identifiers": [
+      "matter-rs_matter_node_7"
+    ],
+    "name": "Hall"
+  },
+  "origin": {
+    "name": "matter-rs",
+    "sw_version": "1.0.0",
+    "support_url": "https://github.com/boesec/matter-rs"
+  },
+  "availability": [
+    {
+      "topic": "matter/connected",
+      "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}"
+    },
+    {
+      "topic": "matter/status/nodes/hall/reachable",
+      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+    }
+  ],
+  "availability_mode": "all",
+  "components": {
+    "e1_light": {
+      "platform": "light",
+      "name": null,
+      "state_topic": "matter/status/nodes/hall/1/on_off",
+      "state_value_template": "{% set v = value_json.val %}{{ ('true' if v else 'false') if v is boolean else None }}",
+      "command_topic": "matter/set/nodes/hall/1/on_off",
+      "payload_on": "true",
+      "payload_off": "false",
+      "unique_id": "matter-rs_matter_node_7_e1_light"
+    },
+    "update": {
+      "platform": "update",
+      "name": "Firmware",
+      "device_class": "firmware",
+      "state_topic": "matter/status/nodes/hall/update",
+      "value_template": "{% macro name(v) %}{{ v.version_string ~ ' (' ~ v.version ~ ')' if v.version_string else v.version }}{% endmacro %}{% set u = value_json.val %}{% set r = u.in_progress %}{% set n = u.found or u.newer or (u.installed if u.availability == 'up-to-date' else none) %}{% if r and (not n or n.version != r.version) %}{% set n = {'version': r.version} %}{% endif %}{% set s = {'in_progress': r is not none, 'update_percentage': r.percent if r else none} %}{% if u.installed %}{% set s = dict(s, installed_version=name(u.installed)) %}{% endif %}{% if n %}{% set s = dict(s, latest_version=name(n)) %}{% endif %}{{ s | to_json }}",
+      "availability": [
+        {
+          "topic": "matter/connected",
+          "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}"
+        },
+        {
+          "topic": "matter/status/nodes/hall/update",
+          "value_template": "{% set u = value_json.val %}{{ 'online' if u.in_progress or u.availability in ['available', 'up-to-date', 'newer-without-file'] else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "unique_id": "matter-rs_matter_node_7_update",
+      "release_url": "https://example.org/notes",
+      "command_topic": "matter/set/nodes/hall/update",
+      "payload_install": "2"
+    }
+  }
+}

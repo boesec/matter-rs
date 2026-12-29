@@ -34,16 +34,36 @@
 //! saturation and the colour coordinates of a colour light are not announced: Home
 //! Assistant takes a colour as one value on one topic, and the items are separate.
 //!
-//! Every entity is available when the instance is connected (`<name>/connected` is not
+//! # The firmware
+//!
+//! A device that takes updates over Matter has one `update` entity more. It reads the
+//! node's `update` item, and shows a version as its text with its number behind it
+//! (`2.1.0 (6650)`): vendors reuse and reorder texts, and Home Assistant compares what it is
+//! shown, so two versions must never look the same, nor a newer one older.
+//!
+//! - **The button names the version.** Home Assistant sends a fixed payload when an update
+//!   is installed (`payload_install`). It is the number of the version found, so the message
+//!   changes with every finding, and a press on an older message asks for the older version,
+//!   which the service refuses. Without an update that can be installed, or with `set`
+//!   switched off, there is no command topic and so no button.
+//! - **"No information" is not "up to date".** Home Assistant says "up to date" when it knows
+//!   two equal versions, and has no way to be told that the newest one is not known any
+//!   more. So the entity is unavailable while nobody knows whether there is something newer.
+//! - It does not depend on the node's `reachable`: a device is gone for a while when it
+//!   applies its update, and what is known of the update is the service's knowledge.
+//!
+//! Every other entity is available when the instance is connected (`<name>/connected` is not
 //! `0`) and the node is reachable (`.../reachable`).
 
-use matter_rs_adapter_api::controlled::{ControlledDevice, ControlledPart, Meter, Reading};
+use matter_rs_adapter_api::controlled::{
+    ControlledDevice, ControlledPart, FirmwareUpdate, Meter, Reading,
+};
 use matter_rs_bridge::{DeviceKind, PartFeature};
 use matter_rs_engine::{EndpointId, NodeId};
 use serde_json::{Map, Value as Json, json};
 
 use crate::instance::discovery_id;
-use crate::nodes::{self, ACTION, REACHABLE};
+use crate::nodes::{self, ACTION, REACHABLE, UPDATE};
 
 /// What the messages are made for: the instance and its settings.
 #[derive(Debug, Clone, Copy)]
@@ -422,6 +442,75 @@ impl Builder<'_> {
         }
     }
 
+    /// The entity of the node's firmware.
+    fn firmware(&mut self, update: &FirmwareUpdate) {
+        let topic = format!(
+            "{}/status/{}",
+            self.instance.name,
+            nodes::node_topic(&self.device.topic, UPDATE)
+        );
+        let value = self.value();
+        // A member that is not known is left out: Home Assistant refuses a null there.
+        let state = [
+            "{% macro name(v) %}{{ v.version_string ~ ' (' ~ v.version ~ ')' if v.version_string \
+             else v.version }}{% endmacro %}",
+            &format!("{{% set u = {value} %}}"),
+            "{% set r = u.in_progress %}",
+            "{% set n = u.found or u.newer or \
+             (u.installed if u.availability == 'up-to-date' else none) %}",
+            "{% if r and (not n or n.version != r.version) %}\
+             {% set n = {'version': r.version} %}{% endif %}",
+            "{% set s = {'in_progress': r is not none, \
+             'update_percentage': r.percent if r else none} %}",
+            "{% if u.installed %}\
+             {% set s = dict(s, installed_version=name(u.installed)) %}{% endif %}",
+            "{% if n %}{% set s = dict(s, latest_version=name(n)) %}{% endif %}",
+            "{{ s | to_json }}",
+        ]
+        .concat();
+        let mut entity = json!({
+            "platform": "update",
+            "name": "Firmware",
+            "device_class": "firmware",
+            "state_topic": topic,
+            "value_template": state,
+            "availability": [
+                self.connected(),
+                {
+                    "topic": topic,
+                    "value_template": format!(
+                        "{{% set u = {value} %}}{{{{ 'online' if u.in_progress or u.availability in \
+                         ['available', 'up-to-date', 'newer-without-file'] else 'offline' }}}}"
+                    ),
+                },
+            ],
+            "availability_mode": "all",
+            "unique_id": format!("{}_{UPDATE}", self.id),
+        });
+        if let Some(found) = update.availability.found() {
+            if let Some(url) = &found.release_notes {
+                entity["release_url"] = json!(url);
+            }
+            if self.device.set_allowed {
+                entity["command_topic"] = json!(format!(
+                    "{}/set/{}",
+                    self.instance.name,
+                    nodes::node_topic(&self.device.topic, UPDATE)
+                ));
+                entity["payload_install"] = json!(found.version.number.to_string());
+            }
+        }
+        self.components.insert(String::from(UPDATE), entity);
+    }
+
+    /// The entry of an availability list that says whether the instance is connected.
+    fn connected(&self) -> Json {
+        json!({
+            "topic": format!("{}/connected", self.instance.name),
+            "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}",
+        })
+    }
+
     fn part(&mut self, part: &ControlledPart) {
         match part.kind {
             DeviceKind::OnOffLight
@@ -464,10 +553,15 @@ impl Builder<'_> {
     }
 }
 
-/// The discovery message of a node: `None` for a node that is not mirrored or has neither
-/// a part nor a reading to announce, whose message is then deleted.
+/// The discovery message of a node with what is known of its firmware: `None` for a node
+/// that is not mirrored or has neither a part nor a reading nor a firmware to announce,
+/// whose message is then deleted.
 #[must_use]
-pub fn document(instance: Instance<'_>, device: &ControlledDevice) -> Option<Json> {
+pub fn document(
+    instance: Instance<'_>,
+    device: &ControlledDevice,
+    update: Option<&FirmwareUpdate>,
+) -> Option<Json> {
     if !device.mirrored {
         return None;
     }
@@ -482,6 +576,9 @@ pub fn document(instance: Instance<'_>, device: &ControlledDevice) -> Option<Jso
     }
     for meter in &device.meters {
         builder.meter(meter);
+    }
+    if let Some(update) = update {
+        builder.firmware(update);
     }
     if builder.components.is_empty() {
         return None;
@@ -502,10 +599,7 @@ pub fn document(instance: Instance<'_>, device: &ControlledDevice) -> Option<Jso
             "support_url": "https://github.com/boesec/matter-rs",
         },
         "availability": [
-            {
-                "topic": format!("{}/connected", instance.name),
-                "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}",
-            },
+            builder.connected(),
             {
                 "topic": reachable,
                 "value_template": format!(

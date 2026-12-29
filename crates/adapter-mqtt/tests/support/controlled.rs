@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use matter_rs_adapter_api::controlled::{
-    ControlRequest, ControlledDevice, ControlledHost, Measured, Reading, SetError, readings,
-    reverse,
+    ControlRequest, ControlledDevice, ControlledHost, EndedUpdate, FirmwareUpdate, FirmwareVersion,
+    FoundUpdate, Measured, Reading, RunningUpdate, SetError, UpdateSource, readings, reverse,
 };
 use matter_rs_bridge::{Attribute, DeviceKind};
 use matter_rs_controller::NodeStructure;
@@ -230,6 +230,7 @@ pub type Asked = (NodeId, Vec<ControlRequest>);
 #[derive(Default)]
 pub struct Host {
     asked: Mutex<Vec<Asked>>,
+    installs: Mutex<Vec<(NodeId, u32)>>,
     answer: Mutex<Option<SetError>>,
 }
 
@@ -249,6 +250,23 @@ impl Host {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// The installations it was asked for: node and version.
+    pub fn installs(&self) -> Vec<(NodeId, u32)> {
+        self.installs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn answered(&self) -> BoxFuture<'static, Result<(), SetError>> {
+        let answer = self
+            .answer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Box::pin(async move { answer.map_or(Ok(()), Err) })
+    }
 }
 
 impl ControlledHost for Host {
@@ -261,11 +279,68 @@ impl ControlledHost for Host {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((node, requests));
-        let answer = self
-            .answer
+        self.answered()
+    }
+
+    fn install_update(
+        &self,
+        node: NodeId,
+        version: u32,
+    ) -> BoxFuture<'static, Result<(), SetError>> {
+        self.installs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        Box::pin(async move { answer.map_or(Ok(()), Err) })
+            .push((node, version));
+        self.answered()
+    }
+}
+
+/// The version `number` with its usual text.
+fn version(number: u32) -> FirmwareVersion {
+    FirmwareVersion {
+        number,
+        text: Some(format!("{number}.0")),
+    }
+}
+
+/// The firmware of a device that runs version `installed` and nothing else known.
+pub fn firmware(installed: u32) -> FirmwareUpdate {
+    FirmwareUpdate {
+        installed: Some(version(installed)),
+        ..FirmwareUpdate::default()
+    }
+}
+
+/// An update to version `number` the ledger offers.
+pub fn found(number: u32) -> FoundUpdate {
+    FoundUpdate {
+        version: version(number),
+        source: UpdateSource::Ledger,
+        size: 4096,
+        release_notes: Some("https://example.org/notes".into()),
+    }
+}
+
+/// An update in progress.
+pub fn running(version: u32, step: &'static str, percent: Option<u8>) -> RunningUpdate {
+    RunningUpdate {
+        version,
+        source: UpdateSource::Ledger,
+        step,
+        percent,
+        started: 1_800_000_000,
+    }
+}
+
+/// An update that ended.
+pub fn ended(version: u32, end: &str) -> EndedUpdate {
+    EndedUpdate {
+        version,
+        source: UpdateSource::Folder,
+        from_version: Some(1),
+        started: 1_800_000_000,
+        ended: 1_800_000_060,
+        end: end.into(),
+        message: format!("it ended as {end}"),
     }
 }
