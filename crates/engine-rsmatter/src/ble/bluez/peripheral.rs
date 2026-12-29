@@ -11,8 +11,8 @@
 //!   end of a socket pair, on which every packet written is one indication. `BlueZ` closes
 //!   its end when the commissioner unsubscribes or disconnects;
 //! - **an advertisement** (`org.bluez.LEAdvertisingManager1.RegisterAdvertisement`), an
-//!   object of this process that says what is advertised. It is taken back while a
-//!   commissioner is subscribed and registered again when it is gone;
+//!   object of this process that says what is advertised and how often. It is taken back
+//!   while a commissioner is subscribed and registered again when it is gone;
 //! - **the end of a connection** (`org.bluez.Device1.Disconnect`) for a commissioner that
 //!   does nothing.
 //!
@@ -49,7 +49,7 @@ use std::os::unix::net::UnixDatagram;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_io::{Async, Timer};
 use matter_rs_engine::BluetoothFault;
@@ -76,6 +76,27 @@ const ADVERTISING_MANAGER: &str = "org.bluez.LEAdvertisingManager1";
 
 /// How often the adapter is looked at while the node is on the air.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often the node is advertised, in milliseconds: the least and the most between two
+/// advertisements, of which the adapter picks one.
+type Interval = (u32, u32);
+
+/// How often the node is advertised for the first [`EAGER_TIME`], and how often from then on.
+/// The Matter Core Specification ("Advertising Interval") has a device advertise every 20 to
+/// 60 ms for 30 seconds and every 150 to 1200 ms after that, which are also the numbers of
+/// the reference SDK
+/// (<https://github.com/project-chip/connectedhomeip/blob/master/src/include/platform/CHIPDeviceConfig.h>).
+/// The second one stays at the quick end of that: a node on a machine saves nothing worth
+/// having by being heard of later, and a connect waits for an advertisement too.
+///
+/// Without these the kernel advertises every 1280 ms. `BlueZ` documents the properties
+/// `MinInterval` and `MaxInterval`, and applies them without its experimental mode
+/// (<https://github.com/bluez/bluez/blob/5.82/src/advertising.c>, the table `parsers`); it
+/// looks for the properties it knows and never sees others, so a `BlueZ` from before them
+/// advertises as it did.
+const EAGER: Interval = (20, 60);
+const STEADY: Interval = (150, 210);
+pub(super) const EAGER_TIME: Duration = Duration::from_secs(30);
 
 /// How many writes of a commissioner wait for the node at most.
 const EVENT_LIMIT: usize = 64;
@@ -121,9 +142,20 @@ struct State {
     advertised: AtomicBool,
     /// The same for the application with the Matter service.
     application: AtomicBool,
+    /// Whether the node is advertised at the interval of the beginning.
+    eager: AtomicBool,
 }
 
 impl State {
+    /// How often the node is advertised right now.
+    fn interval(&self) -> Interval {
+        if self.eager.load(Ordering::SeqCst) {
+            EAGER
+        } else {
+            STEADY
+        }
+    }
+
     fn event(&self, event: CentralEvent) {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         self.events.push(Ok(event));
@@ -360,6 +392,16 @@ impl Advertised {
         true
     }
 
+    #[zbus(property)]
+    fn min_interval(&self) -> u32 {
+        self.state.interval().0
+    }
+
+    #[zbus(property)]
+    fn max_interval(&self) -> u32 {
+        self.state.interval().1
+    }
+
     /// `BlueZ` took the advertisement back: the adapter was switched off or removed.
     fn release(&self) {
         self.state.advertised.store(false, Ordering::SeqCst);
@@ -560,6 +602,32 @@ async fn unregister_advertisement(
     .await;
 }
 
+/// Has the node advertised at the interval for the long run. The advertisement stays
+/// registered: `BlueZ` hears that the properties changed and refreshes it. One that does not
+/// is no loss, the node is advertised all the same.
+async fn calm_down(connection: &Connection, paths: &Paths, state: &State) {
+    state.eager.store(false, Ordering::SeqCst);
+    let told = async {
+        let object = connection
+            .object_server()
+            .interface::<_, Advertised>(&paths.advertisement)
+            .await?;
+        let advertised = object.get().await;
+        // The greater one first: `BlueZ` takes one after the other, and the least must not
+        // be above the most in between.
+        advertised
+            .max_interval_changed(object.signal_emitter())
+            .await?;
+        advertised
+            .min_interval_changed(object.signal_emitter())
+            .await
+    }
+    .await;
+    if let Err(error) = told {
+        log::debug!("the advertising interval stays as it is: {error}");
+    }
+}
+
 /// The process that is `BlueZ` on the bus right now.
 async fn bluez_owner(connection: &Connection) -> Result<String, RadioError> {
     let bus = DBusProxy::new(connection)
@@ -616,14 +684,18 @@ async fn powered(connection: &Connection, adapter: &OwnedObjectPath) -> Result<b
         })
 }
 
-/// Keeps the advertisement as the commissioners come and go, and watches the adapter.
+/// Keeps the advertisement as the commissioners come and go, and watches the adapter. The
+/// node was put on the air just now, and is advertised eagerly for `eager_time` from each
+/// time it is.
 async fn keep(
     connection: Connection,
     adapter: OwnedObjectPath,
     paths: Arc<Paths>,
     state: Arc<State>,
     owner: String,
+    eager_time: Duration,
 ) {
+    let mut eager_until = Instant::now() + eager_time;
     enum Woken {
         Told(Option<Command>),
         Time,
@@ -644,6 +716,8 @@ async fn keep(
                 if state.advertised.load(Ordering::SeqCst) {
                     Ok(())
                 } else {
+                    state.eager.store(true, Ordering::SeqCst);
+                    eager_until = Instant::now() + eager_time;
                     register_advertisement(&connection, &adapter, &paths, &state).await
                 }
             }
@@ -666,6 +740,12 @@ async fn keep(
         if let Err(error) = result {
             state.lose(error);
             return;
+        }
+        if Instant::now() >= eager_until
+            && state.eager.load(Ordering::SeqCst)
+            && state.advertised.load(Ordering::SeqCst)
+        {
+            calm_down(&connection, &paths, &state).await;
         }
     }
 }
@@ -719,6 +799,7 @@ impl BluezRadio {
             commands: Queue::default(),
             advertised: AtomicBool::new(false),
             application: AtomicBool::new(false),
+            eager: AtomicBool::new(true),
         });
         // From here on something may be on the bus: whoever drops this future, at whichever
         // call, leaves the take-down to the owner.
@@ -793,6 +874,7 @@ impl BluezRadio {
                 paths,
                 state.clone(),
                 owner_of_bluez,
+                self.eager_time,
             ),
         ) else {
             owner.finish().await;

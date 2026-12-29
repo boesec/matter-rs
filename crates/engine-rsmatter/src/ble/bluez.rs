@@ -125,6 +125,9 @@ pub struct BluezRadio {
     /// How long a device is connected to until a connection holds.
     #[cfg(feature = "ble")]
     connect_time: Duration,
+    /// How long the node is advertised at the short interval.
+    #[cfg(feature = "ble-advertise")]
+    eager_time: Duration,
 }
 
 impl Default for BluezRadio {
@@ -143,6 +146,8 @@ impl BluezRadio {
             connection: Mutex::new(None),
             #[cfg(feature = "ble")]
             connect_time: central::CONNECT_TIME,
+            #[cfg(feature = "ble-advertise")]
+            eager_time: peripheral::EAGER_TIME,
         }
     }
 
@@ -151,6 +156,13 @@ impl BluezRadio {
     #[cfg(all(test, feature = "ble"))]
     fn with_connect_time(mut self, time: Duration) -> Self {
         self.connect_time = time;
+        self
+    }
+
+    /// Advertises at the short interval for `time`. For tests that see it end.
+    #[cfg(all(test, feature = "ble-advertise"))]
+    fn with_eager_time(mut self, time: Duration) -> Self {
+        self.eager_time = time;
         self
     }
 

@@ -636,3 +636,98 @@ fn is_call(message: &Message, member: &str) -> bool {
             .member()
             .is_some_and(|name| name.as_str() == member)
 }
+
+/// The node says how often it is to be advertised: at the interval the Matter specification
+/// has for the first half minute, and after that at the one for the long run. `BlueZ` reads
+/// the properties when the advertisement is registered and hears of a change.
+#[cfg(feature = "ble-advertise")]
+#[test]
+fn the_node_is_advertised_often_at_first_and_less_often_later() {
+    use crate::ble::{Advertisement, Beacon};
+
+    const ADVERTISEMENT: &str = "org.bluez.LEAdvertisement1";
+    let announced = Advertisement {
+        discriminator: 3840,
+        vendor_id: 0xFFF1,
+        product_id: 0x8001,
+    };
+    let interval = |properties: &HashMap<String, OwnedVariant>, name: &str| {
+        properties
+            .get(name)
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    // What `BlueZ` reads from the advertisement that was registered last.
+    let read = |bus: &Bus| {
+        let path = bus.wait_for("the advertisement", |call| {
+            if !is_call(call, "RegisterAdvertisement") {
+                return None;
+            }
+            let (path, _): (OwnedObjectPath, HashMap<String, OwnedVariant>) =
+                call.body().deserialize().ok()?;
+            Some(path)
+        });
+        let call = Message::method_call(path.as_str(), "GetAll")
+            .sender(":1.1")
+            .interface("org.freedesktop.DBus.Properties")
+            .build(&ADVERTISEMENT)
+            .expect("a call");
+        let serial = call.primary_header().serial_num();
+        bus.send(call.data());
+        bus.wait_for("the properties", |message| {
+            if message.header().reply_serial() != Some(serial) {
+                return None;
+            }
+            let properties: HashMap<String, OwnedVariant> = message.body().deserialize().ok()?;
+            Some((
+                interval(&properties, "MinInterval"),
+                interval(&properties, "MaxInterval"),
+            ))
+        })
+    };
+
+    let directory = Directory::new();
+    let bus = Bus::start(&directory.socket());
+    let radio = directory.radio();
+    let on_air = block_on(radio.advertise(announced)).expect("on the air");
+    assert_eq!(read(&bus), (Some(20), Some(60)));
+    assert_eq!(block_on(on_air.stop()), Ok(()));
+    drop(bus);
+
+    let directory = Directory::new();
+    let bus = Bus::start(&directory.socket());
+    let radio = directory.radio().with_eager_time(Duration::ZERO);
+    let on_air = block_on(radio.advertise(announced)).expect("on the air");
+    let change = |name: &'static str| {
+        bus.wait_for(name, |message| {
+            if message.message_type() != Type::Signal {
+                return None;
+            }
+            let (interface, changed, _): (String, HashMap<String, OwnedVariant>, Vec<String>) =
+                message.body().deserialize().ok()?;
+            (interface == ADVERTISEMENT)
+                .then(|| interval(&changed, name))
+                .flatten()
+        })
+    };
+    assert_eq!(change("MinInterval"), 150);
+    // `BlueZ` never sees a least interval above the most.
+    let signals: Vec<String> = lock(&bus.heard)
+        .iter()
+        .filter(|message| message.message_type() == Type::Signal)
+        .filter_map(|message| {
+            let (_, changed, _): (String, HashMap<String, OwnedVariant>, Vec<String>) =
+                message.body().deserialize().ok()?;
+            changed.into_keys().next()
+        })
+        .collect();
+    assert_eq!(signals, ["MaxInterval", "MinInterval"]);
+    assert_eq!(change("MaxInterval"), 210);
+    assert_eq!(read(&bus), (Some(150), Some(210)));
+    // The advertisement was registered once: a change does not take it off the air.
+    let registered = lock(&bus.heard)
+        .iter()
+        .filter(|call| is_call(call, "RegisterAdvertisement"))
+        .count();
+    assert_eq!(registered, 1);
+    assert_eq!(block_on(on_air.stop()), Ok(()));
+}
