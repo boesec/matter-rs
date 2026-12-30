@@ -34,8 +34,10 @@ fn render(template: &str, payload: &str) -> String {
         serde_json::to_string(&value).expect("a value of JSON")
     });
     // `int` with the value for what is no number, which the filter built in does not have.
-    environment.add_filter("int", |value: String, default: Option<i64>| {
-        value.parse::<i64>().ok().or(default).unwrap_or_default()
+    environment.add_filter("int", |value: minijinja::Value, default: Option<i64>| {
+        let text = value.to_string();
+        let whole = text.split('.').next().unwrap_or_default();
+        whole.parse::<i64>().ok().or(default).unwrap_or_default()
     });
     let value_json = serde_json::from_str::<Json>(payload)
         .map_or(minijinja::Value::UNDEFINED, |json| Serde(json).into());
@@ -97,6 +99,51 @@ fn a_deleted_item_is_no_error_for_any_entity() {
         }
     }
     assert!(rendered > 50, "only {rendered} templates were looked at");
+}
+
+#[test]
+fn a_level_or_position_that_is_not_known_is_nothing_and_not_a_word() {
+    // Home Assistant makes a number of whatever these templates give it, except of nothing:
+    // <https://github.com/home-assistant/core/blob/2026.12.3/homeassistant/components/mqtt/light/schema_basic.py>,
+    // <https://github.com/home-assistant/core/blob/2026.12.3/homeassistant/components/mqtt/cover.py>.
+    let template = |kind: DeviceKind, key: &str, json_payloads: bool| {
+        let instance = discovery::Instance {
+            name: "matter",
+            json_payloads,
+            version: "1.0.0",
+        };
+        let device = device(7, "Hall", "hall", &[kind]);
+        let document = discovery::document(instance, &device, None).expect("announced");
+        document["components"]
+            .as_object()
+            .and_then(|components| components.values().next())
+            .and_then(|entity| entity[key].as_str())
+            .unwrap_or_else(|| panic!("{kind:?} has no {key}"))
+            .to_owned()
+    };
+    for (kind, key, value, shown) in [
+        (
+            DeviceKind::ColorTemperatureLight,
+            "brightness_value_template",
+            120,
+            "120",
+        ),
+        (
+            DeviceKind::ColorTemperatureLight,
+            "color_temp_value_template",
+            300,
+            "300",
+        ),
+        (DeviceKind::WindowCovering, "position_template", 2500, "75"),
+        (DeviceKind::WindowCovering, "tilt_status_template", 0, "100"),
+    ] {
+        let json = template(kind, key, true);
+        assert_eq!(render(&json, r#"{"val":null,"ts":1,"lc":1}"#), "", "{key}");
+        assert_eq!(render(&json, &json!({ "val": value }).to_string()), shown);
+        let plain = template(kind, key, false);
+        assert_eq!(render(&plain, "null"), "", "{key}");
+        assert_eq!(render(&plain, &value.to_string()), shown);
+    }
 }
 
 /// Whether the entity is available, and the state it is given, for a node with this

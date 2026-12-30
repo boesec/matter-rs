@@ -176,8 +176,20 @@ impl Builder<'_> {
 
     /// A template that scales a number; null gives no value.
     fn scaled(&self, expression: &str) -> String {
+        self.scaled_or(expression, "None")
+    }
+
+    /// As [`scaled`](Self::scaled) for the brightness and colour temperature of a light and
+    /// the positions of a cover. Home Assistant has no "not known" for these: it reads
+    /// `None` as a number and logs an error. It ignores an empty text and keeps the last
+    /// value.
+    fn scaled_or_nothing(&self, expression: &str) -> String {
+        self.scaled_or(expression, "''")
+    }
+
+    fn scaled_or(&self, expression: &str, otherwise: &str) -> String {
         format!(
-            "{{% set v = {} %}}{{{{ ({expression}) if v is number else None }}}}",
+            "{{% set v = {} %}}{{{{ ({expression}) if v is number else {otherwise} }}}}",
             self.value()
         )
     }
@@ -220,7 +232,7 @@ impl Builder<'_> {
         let mut light = self.switchable(part, "light");
         if nodes::item_of(part, "level").is_some() {
             light["brightness_state_topic"] = json!(self.status(part, "level"));
-            light["brightness_value_template"] = json!(self.scaled("v"));
+            light["brightness_value_template"] = json!(self.scaled_or_nothing("v"));
             light["brightness_command_topic"] = json!(self.set(part, "level"));
             light["brightness_scale"] = json!(254);
             // Home Assistant switches the light on before it sends a brightness.
@@ -228,7 +240,7 @@ impl Builder<'_> {
         }
         if nodes::item_of(part, "color_temperature").is_some() {
             light["color_temp_state_topic"] = json!(self.status(part, "color_temperature"));
-            light["color_temp_value_template"] = json!(self.scaled("v"));
+            light["color_temp_value_template"] = json!(self.scaled_or_nothing("v"));
             light["color_temp_command_topic"] = json!(self.set(part, "color_temperature"));
         }
         self.add(part, "light", light);
@@ -293,7 +305,7 @@ impl Builder<'_> {
         });
         // Matter counts from open (0) to closed (10000), Home Assistant from closed (0) to
         // open (100).
-        let percent = self.scaled("(100 - v / 100) | round(0) | int");
+        let percent = self.scaled_or_nothing("(100 - v / 100) | round(0) | int");
         let hundredths = "{{ ((100 - position) * 100) | int }}";
         if nodes::item_of(part, "position").is_some() {
             cover["position_topic"] = json!(self.status(part, "position"));

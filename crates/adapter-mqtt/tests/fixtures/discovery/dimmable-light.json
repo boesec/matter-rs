@@ -31,7 +31,7 @@
       "payload_on": "true",
       "payload_off": "false",
       "brightness_state_topic": "matter/status/nodes/hall/1/level",
-      "brightness_value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v) if v is number else None }}",
+      "brightness_value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v) if v is number else '' }}",
       "brightness_command_topic": "matter/set/nodes/hall/1/level",
       "brightness_scale": 254,
       "on_command_type": "first",

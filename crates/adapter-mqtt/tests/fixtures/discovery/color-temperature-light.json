@@ -31,12 +31,12 @@
       "payload_on": "true",
       "payload_off": "false",
       "brightness_state_topic": "matter/status/nodes/hall/1/level",
-      "brightness_value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v) if v is number else None }}",
+      "brightness_value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v) if v is number else '' }}",
       "brightness_command_topic": "matter/set/nodes/hall/1/level",
       "brightness_scale": 254,
       "on_command_type": "first",
       "color_temp_state_topic": "matter/status/nodes/hall/1/color_temperature",
-      "color_temp_value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v) if v is number else None }}",
+      "color_temp_value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v) if v is number else '' }}",
       "color_temp_command_topic": "matter/set/nodes/hall/1/color_temperature",
       "unique_id": "matter-rs_matter_node_7_e1_light"
     }
