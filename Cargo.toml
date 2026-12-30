@@ -72,7 +72,7 @@ rumqttd = { version = "0.20.0", default-features = false }
 # The D-Bus client the Thread radio talks to the border router agent with (and to the service
 # manager, to say why the agent does not run). The version and the features rs-matter is built
 # on, so a build with Bluetooth links nothing new.
-zbus = "6.9"
+zbus = "6.10"
 # The `no_std` lock of the bridge role: a critical-section mutex the embedded target implements;
 # the std build enables its `std` implementation. Already in the dependency graph through
 # rs-matter.

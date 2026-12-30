@@ -512,6 +512,9 @@
 //! - The streams of a connection end when it closes, and with them a Bluetooth link. The radio
 //!   connects anew at its next use, so a restart of the bus needs none of the program.
 //!
+//! (zbus 6.11 since 2026-12-30, for RUSTSEC-2026-0740: up to 6.9 one message of a program on the
+//! same machine could end the connection or use up memory. `zruntime` goes with it, to 0.3.)
+//!
 //! **The fork's `984d3b6` to its `55615b1` (2026-12-27).** No upstream change; one more change of
 //! the fork. Establishing a passcode session fails with `Busy` for a device that is busy with
 //! another commissioner and with the new `PasscodeMismatch` for one with another passcode,

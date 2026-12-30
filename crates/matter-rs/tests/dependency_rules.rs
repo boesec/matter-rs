@@ -1079,3 +1079,20 @@ fn thread_networks_only_with_their_feature() {
     assert!(added.is_empty(), "the feature `thread` adds {added:?}");
     assert!(thread.contains("matter-rs-controller"), "{thread:?}");
 }
+
+/// `engine-rsmatter` runs its background tasks on `zruntime`, the runtime zbus runs its
+/// connections on. With a second version of it in the build they would run on a runtime zbus
+/// knows nothing of, and nothing but this says so: both compile side by side.
+#[test]
+fn the_runtime_of_zbus_is_there_once() {
+    let lock = std::fs::read_to_string(workspace_root().join("Cargo.lock"))
+        .expect("the lock file is readable");
+    let packages = lock
+        .lines()
+        .filter(|line| *line == "name = \"zruntime\"")
+        .count();
+    assert_eq!(
+        packages, 1,
+        "raise `zruntime` in crates/engine-rsmatter to the version zbus depends on"
+    );
+}
