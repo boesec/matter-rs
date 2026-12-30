@@ -1454,6 +1454,8 @@ entity of the part when it is one:
 
 A device that takes updates over Matter adds one `update` entity named `Firmware` (class
 `firmware`, id `<device id>_update`), described in [Firmware updates](#64-firmware-updates).
+Home Assistant shows it under "Configuration" on the device's page; one that an earlier version
+announced moves there when Home Assistant is started again.
 
 The sensors are named `Power`, `Voltage`, `Current`, `Energy` and `Energy exported`, after
 the label of the endpoint where it has one. Their ids are
@@ -1595,6 +1597,14 @@ installed and the found version, the progress and the address of the release not
   can be told apart.
 - "Update all" in Home Assistant starts one update; the others are refused while it runs and
   have to be started afterwards.
+- **A failed update is not shown as one.** The entity goes from "installing" back to "update
+  available": [Home Assistant's update entity](https://developers.home-assistant.io/docs/core/entity/update/)
+  has no state for it, and pressing "Install" counts as done once the message is sent. Why it
+  failed is in `last` of the topic, in the log of the service, in `matter-rs nodes update status`
+  and in the web UI. The update can be started again from the entity.
+- While an update runs Home Assistant refuses a second press itself. When the service is
+  restarted meanwhile, the entity is unavailable until it is back and then offers the update
+  again (`last` says `interrupted`).
 
 ## Deviations from the specification
 
