@@ -474,6 +474,10 @@ impl Builder<'_> {
             "platform": "update",
             "name": "Firmware",
             "device_class": "firmware",
+            // Home Assistant puts an update beside the settings of a device by itself, but not
+            // one that comes over MQTT: without this it stands among what is switched and
+            // measured. The same with and without a button, so that it does not move.
+            "entity_category": "config",
             "state_topic": topic,
             "value_template": state,
             "availability": [

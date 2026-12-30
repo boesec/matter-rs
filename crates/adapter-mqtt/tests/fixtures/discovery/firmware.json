@@ -36,6 +36,7 @@
       "platform": "update",
       "name": "Firmware",
       "device_class": "firmware",
+      "entity_category": "config",
       "state_topic": "matter/status/nodes/hall/update",
       "value_template": "{% macro name(v) %}{{ v.version_string ~ ' (' ~ v.version ~ ')' if v.version_string is defined and v.version_string else v.version }}{% endmacro %}{% set u = value_json.val %}{% set r = u.in_progress %}{% set n = u.found or u.newer or (u.installed if u.availability == 'up-to-date' else none) %}{% if r and (not n or n.version != r.version) %}{% set n = {'version': r.version} %}{% endif %}{% set s = {'in_progress': r is not none, 'update_percentage': r.percent if r else none} %}{% if u.installed %}{% set s = dict(s, installed_version=name(u.installed)) %}{% endif %}{% if n %}{% set s = dict(s, latest_version=name(n)) %}{% endif %}{{ s | to_json }}",
       "availability": [

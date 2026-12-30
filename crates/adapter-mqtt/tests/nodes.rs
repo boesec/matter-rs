@@ -806,6 +806,8 @@ fn the_firmware_is_announced_with_the_version_its_button_installs() {
     assert_eq!(two["command_topic"], "matter/set/nodes/hall/update");
     assert_eq!(two["payload_install"], "2");
     assert_eq!(two["release_url"], "https://example.org/notes");
+    // Beside the settings of the device, not among its controls.
+    assert_eq!(two["entity_category"], "config");
 
     // The next version is another button: a press of the old one names the old version.
     update.availability = UpdateAvailability::Available(found(3));
@@ -827,6 +829,7 @@ fn the_firmware_is_announced_with_the_version_its_button_installs() {
         assert_eq!(entity.get("payload_install"), None);
         assert_eq!(entity.get("release_url"), None);
         assert_eq!(entity["unique_id"], two["unique_id"]);
+        assert_eq!(entity["entity_category"], two["entity_category"]);
     }
 
     // A read-only node shows its update and has no button either.
