@@ -17,7 +17,7 @@
     },
     {
       "topic": "matter/status/nodes/hall/reachable",
-      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+      "value_template": "{{ 'online' if (value_json.val if value_json is defined else none) is true else 'offline' }}"
     }
   ],
   "availability_mode": "all",
@@ -26,7 +26,7 @@
       "platform": "light",
       "name": null,
       "state_topic": "matter/status/nodes/hall/1/on_off",
-      "state_value_template": "{% set v = value_json.val %}{{ ('true' if v else 'false') if v is boolean else None }}",
+      "state_value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ ('true' if v else 'false') if v is boolean else None }}",
       "command_topic": "matter/set/nodes/hall/1/on_off",
       "payload_on": "true",
       "payload_off": "false",
@@ -38,7 +38,7 @@
       "device_class": "firmware",
       "entity_category": "config",
       "state_topic": "matter/status/nodes/hall/update",
-      "value_template": "{% macro name(v) %}{{ v.version_string ~ ' (' ~ v.version ~ ')' if v.version_string is defined and v.version_string else v.version }}{% endmacro %}{% set u = value_json.val %}{% set r = u.in_progress %}{% set n = u.found or u.newer or (u.installed if u.availability == 'up-to-date' else none) %}{% if r and (not n or n.version != r.version) %}{% set n = {'version': r.version} %}{% endif %}{% set s = {'in_progress': r is not none, 'update_percentage': r.percent if r else none} %}{% if u.installed %}{% set s = dict(s, installed_version=name(u.installed)) %}{% endif %}{% if n %}{% set s = dict(s, latest_version=name(n)) %}{% endif %}{{ s | to_json }}",
+      "value_template": "{% macro name(v) %}{{ v.version_string ~ ' (' ~ v.version ~ ')' if v.version_string is defined and v.version_string else v.version }}{% endmacro %}{% set u = (value_json.val if value_json is defined else none) %}{% if u %}{% set r = u.in_progress %}{% set n = u.found or u.newer or (u.installed if u.availability == 'up-to-date' else none) %}{% if r and (not n or n.version != r.version) %}{% set n = {'version': r.version} %}{% endif %}{% set s = {'in_progress': r is not none, 'update_percentage': r.percent if r else none} %}{% if u.installed %}{% set s = dict(s, installed_version=name(u.installed)) %}{% endif %}{% if n %}{% set s = dict(s, latest_version=name(n)) %}{% endif %}{{ s | to_json }}{% endif %}",
       "availability": [
         {
           "topic": "matter/connected",
@@ -46,7 +46,7 @@
         },
         {
           "topic": "matter/status/nodes/hall/update",
-          "value_template": "{% set u = value_json.val %}{{ 'online' if u.in_progress or u.availability in ['available', 'up-to-date', 'newer-without-file'] else 'offline' }}"
+          "value_template": "{% set u = (value_json.val if value_json is defined else none) %}{{ 'online' if u and (u.in_progress or u.availability in ['available', 'up-to-date', 'newer-without-file']) else 'offline' }}"
         }
       ],
       "availability_mode": "all",

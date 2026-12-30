@@ -1,44 +1,102 @@
-//! What Home Assistant makes of the `update` item of a node: the templates of the firmware
-//! entity are rendered with the payload the instance publishes, for every state an update
-//! can be in.
+//! What Home Assistant makes of the discovery messages: their templates are rendered with
+//! the payloads the instance publishes. Every state an update can be in for the firmware
+//! entity, and the empty message that deletes an item for every entity.
 //!
-//! A member that is read and not there is an error here. Home Assistant renders it as
+//! What is read and not there is an error here. Home Assistant renders a missing member as
 //! nothing and logs a warning (`Template variable warning: 'dict object' has no attribute
-//! ...`), so a template can look right and fill the log of whoever uses it. What the entity
-//! has to be given is read from its schema
+//! ...`), and an error when there is no `value_json` at all, so a template can look right and
+//! fill the log of whoever uses it. What the firmware entity has to be given is read from its
+//! schema
 //! (<https://github.com/home-assistant/core/blob/2026.12.3/homeassistant/components/mqtt/update.py>).
 
 #![cfg(feature = "role-controller")]
 
 mod support;
 
+use std::path::Path;
+
 use matter_rs_adapter_api::controlled::{
     ControlledState, FirmwareUpdate, FirmwareVersion, UpdateAvailability,
 };
 use matter_rs_adapter_mqtt::{discovery, nodes};
 use matter_rs_bridge::DeviceKind;
-use minijinja::{Environment, UndefinedBehavior};
+use minijinja::{Environment, UndefinedBehavior, value::Serde};
 use serde_json::{Value as Json, json};
 
 use support::controlled::{Readings, device, ended, firmware, found, running, values};
 
-/// Renders `template` the way Home Assistant does for a message with this payload.
+/// Renders `template` the way Home Assistant does for a message with this payload. There is
+/// a `value_json` only when the payload is JSON, which an empty one is not.
 fn render(template: &str, payload: &str) -> String {
     let mut environment = Environment::new();
     environment.set_undefined_behavior(UndefinedBehavior::Strict);
     environment.add_filter("to_json", |value: minijinja::Value| {
         serde_json::to_string(&value).expect("a value of JSON")
     });
-    let value_json: Json = serde_json::from_str(payload).expect("the item is JSON");
+    // `int` with the value for what is no number, which the filter built in does not have.
+    environment.add_filter("int", |value: String, default: Option<i64>| {
+        value.parse::<i64>().ok().or(default).unwrap_or_default()
+    });
+    let value_json = serde_json::from_str::<Json>(payload)
+        .map_or(minijinja::Value::UNDEFINED, |json| Serde(json).into());
     environment
         .render_str(
             template,
-            minijinja::context! {
-                value => payload,
-                value_json => minijinja::value::Serde(&value_json),
-            },
+            minijinja::context! { value => payload, value_json },
         )
-        .unwrap_or_else(|error| panic!("{error:#} for {payload}"))
+        .unwrap_or_else(|error| panic!("{error:#} for {payload:?}"))
+}
+
+/// The templates in a discovery message that read a status topic, with their keys.
+fn status_templates(json: &Json, found: &mut Vec<(String, String)>) {
+    match json {
+        Json::Object(members) => {
+            for (key, member) in members {
+                match member {
+                    // The others make what Home Assistant sends.
+                    Json::String(template)
+                        if key.ends_with("template")
+                            && !key.contains("command")
+                            && !key.starts_with("set_") =>
+                    {
+                        found.push((key.clone(), template.clone()));
+                    }
+                    _ => status_templates(member, found),
+                }
+            }
+        }
+        Json::Array(items) => {
+            for item in items {
+                status_templates(item, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn a_deleted_item_is_no_error_for_any_entity() {
+    let messages = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/discovery");
+    let mut rendered = 0;
+    for entry in std::fs::read_dir(&messages).expect("the golden files") {
+        let path = entry.expect("a golden file").path();
+        let text = std::fs::read_to_string(&path).expect("a golden file");
+        let message: Json = serde_json::from_str(&text).expect("a discovery message");
+        let mut templates = Vec::new();
+        status_templates(&message, &mut templates);
+        assert!(!templates.is_empty(), "{}", path.display());
+        for (key, template) in templates {
+            // Not known, not available, or nothing at all: never a value.
+            let shown = render(&template, "");
+            assert!(
+                ["None", "none", "offline", ""].contains(&&*shown),
+                "{}: {key} makes {shown:?} of a deleted item: {template}",
+                path.display()
+            );
+            rendered += 1;
+        }
+    }
+    assert!(rendered > 50, "only {rendered} templates were looked at");
 }
 
 /// Whether the entity is available, and the state it is given, for a node with this

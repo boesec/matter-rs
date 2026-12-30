@@ -17,7 +17,7 @@
     },
     {
       "topic": "matter/status/nodes/hall/reachable",
-      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+      "value_template": "{{ 'online' if (value_json.val if value_json is defined else none) is true else 'offline' }}"
     }
   ],
   "availability_mode": "all",
@@ -26,7 +26,7 @@
       "platform": "device_automation",
       "automation_type": "trigger",
       "topic": "matter/status/nodes/hall/1/action",
-      "value_template": "{% set v = value_json.val %}{{ v if v is string else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ v if v is string else None }}",
       "payload": "press",
       "type": "button_short_press",
       "subtype": "button_1"
@@ -35,7 +35,7 @@
       "platform": "device_automation",
       "automation_type": "trigger",
       "topic": "matter/status/nodes/hall/1/action",
-      "value_template": "{% set v = value_json.val %}{{ v if v is string else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ v if v is string else None }}",
       "payload": "long-press",
       "type": "button_long_press",
       "subtype": "button_1"
@@ -44,7 +44,7 @@
       "platform": "device_automation",
       "automation_type": "trigger",
       "topic": "matter/status/nodes/hall/1/action",
-      "value_template": "{% set v = value_json.val %}{{ v if v is string else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ v if v is string else None }}",
       "payload": "long-release",
       "type": "button_long_release",
       "subtype": "button_1"
@@ -53,7 +53,7 @@
       "platform": "device_automation",
       "automation_type": "trigger",
       "topic": "matter/status/nodes/hall/1/action",
-      "value_template": "{% set v = value_json.val %}{{ v if v is string else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ v if v is string else None }}",
       "payload": "multi-press-2",
       "type": "button_double_press",
       "subtype": "button_1"
@@ -62,7 +62,7 @@
       "platform": "device_automation",
       "automation_type": "trigger",
       "topic": "matter/status/nodes/hall/1/action",
-      "value_template": "{% set v = value_json.val %}{{ v if v is string else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ v if v is string else None }}",
       "payload": "multi-press-3",
       "type": "button_triple_press",
       "subtype": "button_1"

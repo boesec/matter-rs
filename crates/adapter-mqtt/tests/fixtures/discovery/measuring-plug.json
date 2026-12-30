@@ -17,7 +17,7 @@
     },
     {
       "topic": "matter/status/nodes/hall/reachable",
-      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+      "value_template": "{{ 'online' if (value_json.val if value_json is defined else none) is true else 'offline' }}"
     }
   ],
   "availability_mode": "all",
@@ -29,7 +29,7 @@
       "payload_off": "false",
       "command_topic": "matter/set/nodes/hall/1/on_off",
       "payload_on": "true",
-      "value_template": "{% set v = value_json.val %}{{ ('true' if v else 'false') if v is boolean else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ ('true' if v else 'false') if v is boolean else None }}",
       "unique_id": "matter-rs_matter_node_7_e1_switch"
     },
     "e1_power": {
@@ -39,7 +39,7 @@
       "state_class": "measurement",
       "unit_of_measurement": "W",
       "state_topic": "matter/status/nodes/hall/1/power",
-      "value_template": "{% set v = value_json.val %}{{ (v / 1000) if v is number else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v / 1000) if v is number else None }}",
       "unique_id": "matter-rs_matter_node_7_e1_power"
     },
     "e1_voltage": {
@@ -49,7 +49,7 @@
       "state_class": "measurement",
       "unit_of_measurement": "V",
       "state_topic": "matter/status/nodes/hall/1/voltage",
-      "value_template": "{% set v = value_json.val %}{{ (v / 1000) if v is number else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v / 1000) if v is number else None }}",
       "unique_id": "matter-rs_matter_node_7_e1_voltage"
     },
     "e1_current": {
@@ -59,7 +59,7 @@
       "state_class": "measurement",
       "unit_of_measurement": "A",
       "state_topic": "matter/status/nodes/hall/1/current",
-      "value_template": "{% set v = value_json.val %}{{ (v / 1000) if v is number else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v / 1000) if v is number else None }}",
       "unique_id": "matter-rs_matter_node_7_e1_current"
     },
     "e1_energy_imported": {
@@ -69,7 +69,7 @@
       "state_class": "total_increasing",
       "unit_of_measurement": "kWh",
       "state_topic": "matter/status/nodes/hall/1/energy_imported",
-      "value_template": "{% set v = value_json.val %}{{ (v / 1000000) if v is number else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v / 1000000) if v is number else None }}",
       "unique_id": "matter-rs_matter_node_7_e1_energy_imported"
     },
     "e2_energy_exported": {
@@ -79,7 +79,7 @@
       "state_class": "total_increasing",
       "unit_of_measurement": "kWh",
       "state_topic": "matter/status/nodes/hall/2/energy_exported",
-      "value_template": "{% set v = value_json.val %}{{ (v / 1000000) if v is number else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ (v / 1000000) if v is number else None }}",
       "unique_id": "matter-rs_matter_node_7_e2_energy_exported"
     }
   }

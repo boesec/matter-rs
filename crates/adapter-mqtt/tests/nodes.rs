@@ -546,7 +546,9 @@ fn the_readings_are_announced_as_sensors_beside_the_plug_they_belong_to() {
         // gives no value.
         assert_eq!(
             sensor["value_template"],
-            format!("{{% set v = value_json.val %}}{{{{ ({factor}) if v is number else None }}}}")
+            format!(
+                "{{% set v = (value_json.val if value_json is defined else none) %}}{{{{ ({factor}) if v is number else None }}}}"
+            )
         );
         // A reading is nothing to set.
         assert_eq!(sensor.get("command_topic"), None, "{key}");
@@ -560,7 +562,7 @@ fn the_readings_are_announced_as_sensors_beside_the_plug_they_belong_to() {
     let document = discovery::document(plain_payloads, &measuring, None).expect("announced");
     assert_eq!(
         document["components"]["e1_power"]["value_template"],
-        "{% set v = value_json %}{{ (v / 1000) if v is number else None }}"
+        "{% set v = (value_json if value_json is defined else none) %}{{ (v / 1000) if v is number else None }}"
     );
 
     // A device that only measures is announced with its sensors alone.

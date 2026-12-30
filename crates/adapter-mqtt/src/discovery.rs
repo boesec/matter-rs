@@ -138,13 +138,18 @@ impl Builder<'_> {
         )
     }
 
-    /// The expression for the value of a status item in a template: a boolean, a number
-    /// or null.
+    /// The expression for the value of a status item in a template: a boolean, a number,
+    /// a structure or null.
+    ///
+    /// It is null for an empty message as well. That is how a retained item is deleted, and
+    /// Home Assistant renders the templates of an entity with it when the item of a node goes
+    /// before the entity does; there is no `value_json` then, and reading it is an error in
+    /// Home Assistant's log.
     const fn value(&self) -> &'static str {
         if self.instance.json_payloads {
-            "value_json.val"
+            "(value_json.val if value_json is defined else none)"
         } else {
-            "value_json"
+            "(value_json if value_json is defined else none)"
         }
     }
 
@@ -188,9 +193,13 @@ impl Builder<'_> {
     /// A template for an item that is a word; null gives no value.
     fn word(&self) -> String {
         if self.instance.json_payloads {
-            String::from("{% set v = value_json.val %}{{ v if v is string else None }}")
+            format!(
+                "{{% set v = {} %}}{{{{ v if v is string else None }}}}",
+                self.value()
+            )
         } else {
-            String::from("{{ value if value != 'null' else None }}")
+            // Empty when the item was deleted.
+            String::from("{{ value if value not in ['', 'null'] else None }}")
         }
     }
 
@@ -452,12 +461,13 @@ impl Builder<'_> {
         let value = self.value();
         // A member that is not known is left out: Home Assistant refuses a null there. Not
         // every version comes with its text (`newer` and `in_progress` have the number only),
-        // and Home Assistant logs a warning for a member that is read and not there.
+        // and Home Assistant logs a warning for a member that is read and not there. Nothing
+        // is rendered when the item was deleted, which Home Assistant takes for no message.
         let state = [
             "{% macro name(v) %}{{ v.version_string ~ ' (' ~ v.version ~ ')' \
              if v.version_string is defined and v.version_string else v.version }}{% endmacro %}",
             &format!("{{% set u = {value} %}}"),
-            "{% set r = u.in_progress %}",
+            "{% if u %}{% set r = u.in_progress %}",
             "{% set n = u.found or u.newer or \
              (u.installed if u.availability == 'up-to-date' else none) %}",
             "{% if r and (not n or n.version != r.version) %}\
@@ -467,7 +477,7 @@ impl Builder<'_> {
             "{% if u.installed %}\
              {% set s = dict(s, installed_version=name(u.installed)) %}{% endif %}",
             "{% if n %}{% set s = dict(s, latest_version=name(n)) %}{% endif %}",
-            "{{ s | to_json }}",
+            "{{ s | to_json }}{% endif %}",
         ]
         .concat();
         let mut entity = json!({
@@ -485,8 +495,9 @@ impl Builder<'_> {
                 {
                     "topic": topic,
                     "value_template": format!(
-                        "{{% set u = {value} %}}{{{{ 'online' if u.in_progress or u.availability in \
-                         ['available', 'up-to-date', 'newer-without-file'] else 'offline' }}}}"
+                        "{{% set u = {value} %}}{{{{ 'online' if u and (u.in_progress or \
+                         u.availability in ['available', 'up-to-date', 'newer-without-file']) \
+                         else 'offline' }}}}"
                     ),
                 },
             ],
