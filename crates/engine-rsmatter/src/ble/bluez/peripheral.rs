@@ -34,6 +34,19 @@
 //! dropped, whichever call was under way; a call whose answer nobody waited for counts as
 //! made.
 //!
+//! **`BlueZ` is a client of the commissioner as well.** It reads the services of whoever
+//! connects, for its own ends: the battery level among them. An iPhone or iPad gives that
+//! only to what is paired with it over Bluetooth, `BlueZ` asks for the pairing, the phone
+//! refuses, and the kernel ends the connection about a second after the commissioner
+//! subscribed
+//! (<https://github.com/bluez/bluez/blob/5.82/profiles/battery/battery.c>, `change_security`
+//! in <https://github.com/bluez/bluez/blob/5.82/src/shared/att.c>, `smp_recv_cb` in
+//! <https://github.com/torvalds/linux/blob/v6.12/net/bluetooth/smp.c>). No call and no
+//! property of the bus keeps `BlueZ` from it: with an agent of our own, on an adapter that is
+//! not pairable, with the device trusted or its profile disconnected it goes the same way.
+//! Only its configuration file does, which is not ours; what is left to this module is to
+//! say that it happened ([`Announced::read_battery_of`]).
+//!
 //! **Nothing here waits or fails for a commissioner.** The calls of `BlueZ` are answered at
 //! once from a queue of fixed size: a commissioner that writes faster than the node reads is
 //! told that the write failed. A second one that subscribes is refused.
@@ -73,6 +86,9 @@ use crate::ble::{
 
 const GATT_MANAGER: &str = "org.bluez.GattManager1";
 const ADVERTISING_MANAGER: &str = "org.bluez.LEAdvertisingManager1";
+
+/// The service with the battery level, as `BlueZ` writes its UUID.
+const BATTERY_SERVICE_UUID: &str = "0000180f-0000-1000-8000-00805f9b34fb";
 
 /// How often the adapter is looked at while the node is on the air.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -901,6 +917,28 @@ impl Beacon for BluezRadio {
     }
 }
 
+impl OnAir {
+    /// The commissioner `central` as `BlueZ` knows it.
+    fn device(
+        &self,
+        central: &str,
+    ) -> impl Future<Output = Result<DeviceProxy<'static>, RadioError>> + Send + use<> {
+        // Only a device of the adapter the node is on: the name came from `BlueZ`.
+        let path = OwnedObjectPath::try_from(central)
+            .ok()
+            .filter(|path| path.as_str().starts_with(self.adapter.as_str()));
+        let connection = self.connection.clone();
+        async move {
+            DeviceProxy::builder(&connection)
+                .destination(BLUEZ)
+                .path(path.ok_or(RadioError::Disconnected)?)
+                .build()
+                .await
+                .map_err(|error| bus_error(&error))
+        }
+    }
+}
+
 impl Announced for OnAir {
     fn next(&self) -> RadioFuture<'_, CentralEvent> {
         Box::pin(async {
@@ -938,17 +976,7 @@ impl Announced for OnAir {
     fn release(&self, central: &str) -> RadioFuture<'_, ()> {
         let central = central.to_owned();
         Box::pin(async move {
-            // Only a device of the adapter the node is on: the name came from `BlueZ`.
-            let path = OwnedObjectPath::try_from(central)
-                .ok()
-                .filter(|path| path.as_str().starts_with(self.adapter.as_str()))
-                .ok_or(RadioError::Disconnected)?;
-            let device = DeviceProxy::builder(&self.connection)
-                .destination(BLUEZ)
-                .path(path.clone())
-                .build()
-                .await
-                .map_err(|error| bus_error(&error))?;
+            let device = self.device(&central).await?;
             let ended = device.disconnect().await.map_err(|error| bus_error(&error));
             // The subscription of that commissioner ends here, whatever the Bluetooth
             // service does with its end of the socket: one that keeps it open (a
@@ -957,7 +985,7 @@ impl Announced for OnAir {
             // commissioner. The reader hears the end and says that it is over.
             let socket = lock(&self.state.subscription)
                 .as_ref()
-                .filter(|subscription| subscription.central == path.as_str())
+                .filter(|subscription| subscription.central == central)
                 .map(|subscription| subscription.socket.clone());
             if let Some(socket) = socket
                 && let Err(error) = socket.get_ref().shutdown(std::net::Shutdown::Both)
@@ -966,6 +994,22 @@ impl Announced for OnAir {
                 self.state.unsubscribed(&socket);
             }
             ended
+        })
+    }
+
+    /// `BlueZ` lists the services of a device that connects to this machine only where it
+    /// has read them, and reads the battery level of each that has the service.
+    fn read_battery_of(&self, central: &str) -> RadioFuture<'_, bool> {
+        let device = self.device(central);
+        Box::pin(async move {
+            let services = device
+                .await?
+                .uuids()
+                .await
+                .map_err(|error| bus_error(&error))?;
+            Ok(services
+                .iter()
+                .any(|uuid| uuid.eq_ignore_ascii_case(BATTERY_SERVICE_UUID)))
         })
     }
 

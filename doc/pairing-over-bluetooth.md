@@ -42,8 +42,11 @@ screen; into a pipe or a file it writes the text only. The picture is the pairin
 stays in the scrollback of the terminal like the digits do.
 
 **Scan the QR code rather than type the digits.** Typing the 11 digits of a machine without a
-network was seen to fail once, with a Pixel and Google Home: the phone searched without end
-and never connected, less than 2 m away, although the digits were right.
+network was seen to fail both times it was tried, with a Pixel and Google Home on different
+days: the phone searched without end and never connected, less than 2 m away. The digits were
+right, they fitted what the node advertised, and a second radio received the advertisement.
+The QR code of the same node worked at once each time. Apple Home was tried with the QR code
+only, and that works with the setting under [An iPhone or iPad](#an-iphone-or-ipad).
 
 ## What it needs
 
@@ -69,15 +72,18 @@ and never connected, less than 2 m away, although the digits were right.
    `sudo matter-rs validate /etc/matter-rs/config.toml`.
 3. Print the pairing code, where nobody else reads it:
    `sudo matter-rs pairing-info /etc/matter-rs/config.toml`. Run it on a terminal, which shows
-   the QR code; keep the output, or a photo of the picture, for step 6.
-4. Start the service: `sudo systemctl start matter-rs`. It starts without a network: the unit
+   the QR code; keep the output, or a photo of the picture, for step 7.
+4. **Only if an iPhone or iPad is to pair it:** change one setting of BlueZ and restart it, as
+   described under [An iPhone or iPad](#an-iphone-or-ipad). Without it Apple Home says "unable
+   to connect to network" about a second after it has found the bridge.
+5. Start the service: `sudo systemctl start matter-rs`. It starts without a network: the unit
    waits only until NetworkManager has looked at its connections, a few seconds after a
    boot. (Where `systemd-networkd` runs as well and has an interface configured that gets no
    link, its `systemd-networkd-wait-online` holds the start for up to two minutes.)
-5. Take the machine off the cable. Within a few seconds the node advertises, as long as its
+6. Take the machine off the cable. Within a few seconds the node advertises, as long as its
    commissioning window is open (15 minutes after the start of a node no ecosystem has paired;
    `sudo matter-rs commissioning open` opens it again).
-6. Pair it in the app of the ecosystem as a new device, by scanning the QR code of step 3 (see
+7. Pair it in the app of the ecosystem as a new device, by scanning the QR code of step 3 (see
    [The pairing code](#the-pairing-code)). The app asks for the Wi-Fi network, or gives the one
    of the phone.
 
@@ -104,6 +110,59 @@ advertise, and a further ecosystem is paired over the network. Removing the node
 ecosystem leaves the Wi-Fi of the machine as it is. To give the machine another Wi-Fi later,
 change it in the network service yourself (`nmcli device wifi connect`, or the file of
 `wpa_supplicant`).
+
+## An iPhone or iPad
+
+With the defaults of BlueZ (seen with 5.82, the one of Debian 13 and Raspberry Pi OS) Apple Home
+cannot pair the bridge over Bluetooth: it finds it, connects, and says **"unable to connect to
+network"** about a second later, every time. No Wi-Fi is involved yet.
+
+The reason is not in the pairing. BlueZ reads the services of whoever connects to the machine,
+the battery level among them. An iPhone or iPad gives that only to what is paired with it over
+Bluetooth, which Matter does not need; it refuses, and Linux ends the connection. A program cannot
+keep BlueZ from it, so the service cannot do it for you, and the package changes no file of
+BlueZ. The remedy is one setting:
+
+1. In `/etc/bluetooth/main.conf`, in the section `[General]`, set
+
+   ```ini
+   ReverseServiceDiscovery = false
+   ```
+
+   The file Debian installs has the line, commented out and with `true`; this changes it:
+
+   ```sh
+   sudo sed -i 's/^#\?ReverseServiceDiscovery *=.*/ReverseServiceDiscovery = false/' /etc/bluetooth/main.conf
+   grep ^ReverseServiceDiscovery /etc/bluetooth/main.conf
+   ```
+
+2. Restart BlueZ: `sudo systemctl restart bluetooth`. Bluetooth devices connected to the
+   machine are disconnected by that. The service notices and advertises again after about ten
+   seconds.
+3. Pair again. An iPad with Apple Home and the QR code went through with this setting.
+
+The service writes a warning into its log when it sees the case (`journalctl -u matter-rs`):
+"the Bluetooth connection to a commissioner ended after 1.0 s, before the pairing was complete".
+
+**What the setting costs.** BlueZ no longer looks at what a device offers that connects to this
+machine by itself. Nothing changes for devices this machine connects to, so a matter-rs
+[controller](controller.md#bluetooth) on it still commissions over Bluetooth. A machine that does nothing
+else with Bluetooth loses nothing. To know otherwise:
+
+- A phone that plays music to this machine may offer less remote control. The narrower setting
+  `Client = false` in the section `[GATT]` leaves classic Bluetooth, audio among it, as it is and
+  keeps the connection of a phone just as well. It was tried with a simulated phone, not with an
+  Apple device, and needs BlueZ 5.75 or later. The `main.conf` of BlueZ 5.75 to 5.84 has the
+  commented line in the section `[CSIS]`, where it has no effect: write it below `[GATT]`.
+- With a BlueZ before 5.81 (Debian 12, Ubuntu 24.04) either setting also concerns Bluetooth LE
+  devices the machine connects to again by itself, a keyboard for example. That is how its source
+  reads; it was not tried. BlueZ knows `ReverseServiceDiscovery` for Bluetooth LE since 5.51.
+- `main.conf` belongs to the package `bluez`. BlueZ reads this one file and no directory of
+  additions, so an upgrade of `bluez` that brings a new `main.conf` asks whether to keep yours: keep
+  it.
+
+The setting is needed for pairing over Bluetooth only. It can be taken back once the bridge is
+paired, and is needed again for the next iPhone or iPad that pairs it over Bluetooth.
 
 ## A machine with wpa_supplicant
 
@@ -212,6 +271,12 @@ itself. What the last attempt to join came to (`auth-failed`, ...) stays until t
 attempt.
 
 ## When pairing fails
+
+**Apple Home says "unable to connect to network" about a second after it has found the bridge.**
+BlueZ ended the connection, see [An iPhone or iPad](#an-iphone-or-ipad).
+
+**The phone searches and never connects after the 11 digits were typed.** Scan the QR code, see
+[The pairing code](#the-pairing-code).
 
 **The commissioner finds the node late or not at all, or the connection drops.** The signal is
 weak: bring the commissioner nearer. While its window is open the node advertises every 20 to

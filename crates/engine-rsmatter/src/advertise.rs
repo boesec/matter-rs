@@ -41,6 +41,15 @@
 //! (`controller::bluetooth`), a message for the commissioner is queued here and handed to
 //! BTP by this job, so that the node's transport is done with it at once.
 //!
+//! **A link the system ends is named.** The Bluetooth service of Linux reads the services of
+//! whoever connects, and that ends the connection of an iPhone or iPad within about a second.
+//! Nothing this process may do keeps it from that, so the job says what happened and where the
+//! remedy is described, when three things come together: the link of a commissioner ended
+//! within [`BRIEF_LINK`] after it subscribed, no fabric was added by then, and the radio says
+//! that the battery level of the commissioner was read. A commissioner that ends its first
+//! link itself and comes back, as Google Home does after about eight seconds, or a link lost
+//! to a weak signal is not that.
+//!
 //! **Addresses.** rs-matter tells sessions apart by the address of their peer. A
 //! commissioner gets a made-up one, new for every time one turns up, so that a session left
 //! over from an earlier link is never taken for the new one. They are locally administered
@@ -73,6 +82,14 @@ const HANDSHAKE_TIME: Duration = Duration::from_secs(30);
 
 /// How long a commissioner has to set up a Matter session after it subscribed.
 const SESSION_TIME: Duration = Duration::from_secs(60);
+
+/// How soon after a commissioner subscribed its link has ended when the Bluetooth service of
+/// the system ended it: seen after about one second. Google Home ends its first link itself
+/// after about eight, and comes back.
+const BRIEF_LINK: Duration = Duration::from_secs(5);
+
+/// How long the radio has to say what it knows about a commissioner that is gone.
+const ANSWER_TIME: Duration = Duration::from_secs(2);
 
 /// How often the job looks whether the commissioner still does something.
 const IDLE_CHECK: Duration = Duration::from_secs(1);
@@ -117,6 +134,8 @@ struct Link {
     since: Instant,
     /// When it subscribed to the indications, if it has.
     subscribed: Option<Instant>,
+    /// How many fabrics the node had when it turned up.
+    fabrics: usize,
 }
 
 /// Why the node is no longer served on the air as it was.
@@ -361,13 +380,15 @@ impl Advertiser {
         // Raised when the commissioner subscribed or went away.
         let turned = Notification::new();
         let lost = |link: &RefCell<Option<Link>>| {
-            if link.borrow_mut().take().is_some() {
+            let ended = link.borrow_mut().take();
+            if ended.is_some() {
                 self.forget_peer();
                 self.set_state(BluetoothAdvertising::Advertising);
                 turned.notify();
                 // Without a commissioner the network of the host has its word again.
                 self.changed.notify();
             }
+            ended
         };
 
         let incoming = async {
@@ -378,7 +399,7 @@ impl Advertiser {
                 };
                 match event {
                     CentralEvent::Written { central, mtu, data } => {
-                        let Some(known) = self.admit(&link, &central, mtu) else {
+                        let Some(known) = self.admit(&link, &central, mtu, matter) else {
                             continue;
                         };
                         // A packet that breaks the protocol closes the transport session
@@ -391,7 +412,7 @@ impl Advertiser {
                         }
                     }
                     CentralEvent::Subscribed { central, mtu } => {
-                        if self.admit(&link, &central, mtu).is_none() {
+                        if self.admit(&link, &central, mtu, matter).is_none() {
                             continue;
                         }
                         if let Some(link) = link.borrow_mut().as_mut() {
@@ -410,7 +431,9 @@ impl Advertiser {
                             .is_some_and(|link| link.central == central);
                         if served {
                             log::info!("the commissioner on Bluetooth is gone");
-                            lost(&link);
+                            if let Some(ended) = lost(&link) {
+                                self.explain(&ended, announced, matter).await;
+                            }
                         }
                     }
                 }
@@ -445,7 +468,10 @@ impl Advertiser {
                     match announced.indicate(buffer[..len].to_vec()).await {
                         Ok(()) => {}
                         Err(RadioError::Disconnected) => {
-                            lost(&link);
+                            // Noticed here before the radio said so.
+                            if let Some(ended) = lost(&link) {
+                                self.explain(&ended, announced, matter).await;
+                            }
                             break;
                         }
                         Err(error) => return Ended::Radio(error),
@@ -500,7 +526,13 @@ impl Advertiser {
 
     /// The commissioner `central` as the one being served: the first that turns up is, and
     /// another one meanwhile is not (`None`).
-    fn admit(&self, link: &RefCell<Option<Link>>, central: &str, mtu: Option<u16>) -> Option<Link> {
+    fn admit(
+        &self,
+        link: &RefCell<Option<Link>>,
+        central: &str,
+        mtu: Option<u16>,
+        matter: &Matter<'_>,
+    ) -> Option<Link> {
         let mut link = link.borrow_mut();
         match link.as_mut() {
             Some(known) if known.central == central => {
@@ -521,10 +553,37 @@ impl Advertiser {
                     mtu,
                     since: Instant::now(),
                     subscribed: None,
+                    fabrics: fabrics(matter),
                 });
             }
         }
         link.clone()
+    }
+
+    /// Says why the link `ended` is over, where the Bluetooth service of the system is the
+    /// likely cause; see the top of this module.
+    async fn explain(&self, ended: &Link, announced: &dyn Announced, matter: &Matter<'_>) {
+        let Some(lasted) = ended.subscribed.map(|subscribed| subscribed.elapsed()) else {
+            return;
+        };
+        if lasted >= BRIEF_LINK || fabrics(matter) != ended.fabrics {
+            return;
+        }
+        let read = select(
+            announced.read_battery_of(&ended.central),
+            Timer::after(ANSWER_TIME),
+        );
+        if matches!(read.await, Either::First(Ok(true))) {
+            log::warn!(
+                "the Bluetooth connection to a commissioner ended after {}.{} s, before the \
+                 pairing was complete. The Bluetooth service of this machine (BlueZ) had read \
+                 its battery level, which an iPhone or iPad refuses, and that ends the \
+                 connection every time. The remedy is a setting of BlueZ: see \"An iPhone or \
+                 iPad\" in doc/pairing-over-bluetooth.md",
+                lasted.as_millis() / 1000,
+                lasted.as_millis() % 1000 / 100,
+            );
+        }
     }
 
     /// Why the commissioner `link` is let go of, if it is.
@@ -550,6 +609,11 @@ impl Advertiser {
         });
         (!talks).then_some("it set up no Matter session")
     }
+}
+
+/// How many fabrics the node has.
+fn fabrics(matter: &Matter<'_>) -> usize {
+    matter.with_state(|state| state.fabrics.iter().count())
 }
 
 /// The fault the facade names for a radio that could not advertise.

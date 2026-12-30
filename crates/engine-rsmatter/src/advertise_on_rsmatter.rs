@@ -313,6 +313,68 @@ fn a_commissioner_that_does_nothing_is_let_go_of() {
     block_on(node.stop()).unwrap();
 }
 
+/// The Bluetooth service of Linux reads the battery level of an iPhone or iPad, which ends the
+/// connection a second after it was made. The log names that and the guide with the remedy,
+/// and it does so for nothing else: not where no battery level was read (a weak signal, a
+/// Bluetooth service with the remedy), not for a commissioner that the node let go of, and
+/// not for one that ends its first link itself after about eight seconds and comes back, as
+/// Google Home does.
+#[test]
+fn a_link_the_system_ended_is_explained_and_no_other() {
+    // Only this test lets the system read a battery level in the process with others.
+    let capture = crate::contract_on_rsmatter::capture();
+    let _recording = capture.record();
+    let explained = || {
+        capture
+            .lines()
+            .iter()
+            .filter(|line| line.contains("doc/pairing-over-bluetooth.md"))
+            .inspect(|line| assert!(line.starts_with("WARN "), "{line}"))
+            .count()
+    };
+    let beacon = FakeBeacon::new();
+    let engine = engine_with(&beacon, quick_retry());
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    // What the system does is set while the link stands: by then the node is done with the
+    // link before.
+    let link = |name: &str, system_reads: bool, lasts: Duration| {
+        wait_for_state(&*node, BluetoothAdvertising::Advertising);
+        let central = beacon.central(name).expect("the node is on the air");
+        central.write(HANDSHAKE_REQUEST.to_vec()).unwrap();
+        central.subscribe().unwrap();
+        block_on_within(central.indication(), WAIT).expect("the handshake is answered");
+        wait_for_state(&*node, BluetoothAdvertising::Connected);
+        beacon.read_batteries(system_reads);
+        thread::sleep(lasts);
+        central.disconnect();
+        wait_for_state(&*node, BluetoothAdvertising::Advertising);
+    };
+    link("weak signal", false, Duration::from_millis(300));
+    link("google home", true, Duration::from_secs(8));
+    // The next one is explained, so what the ones before came to is in the log by then.
+    link("ipad", true, Duration::from_secs(1));
+    wait_until("the link is explained", || explained() > 0);
+    assert_eq!(explained(), 1);
+    link("ipad again", true, Duration::from_secs(1));
+    wait_until("the second link is explained", || explained() == 2);
+    block_on(node.stop()).unwrap();
+
+    // Let go of by the node for doing nothing, which is its own reason and logged as that.
+    let beacon = FakeBeacon::new();
+    beacon.read_batteries(true);
+    let engine = engine_with(&beacon, short_patience());
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    wait_for_state(&*node, BluetoothAdvertising::Advertising);
+    let silent = beacon.central("silent").expect("the node is on the air");
+    silent.subscribe().unwrap();
+    wait_until("the silent commissioner is let go of", || {
+        silent.was_released()
+    });
+    wait_for_state(&*node, BluetoothAdvertising::Advertising);
+    block_on(node.stop()).unwrap();
+    assert_eq!(explained(), 2);
+}
+
 /// A radio says that a commissioner is gone when its connection has ended, and that may be
 /// after the node let go of it and began to serve the next one. The late word is about the
 /// one that is gone: the next one keeps its link.
@@ -826,6 +888,8 @@ mod between_two_nodes {
         wait_until("the radio is asked again", || beacon.asked() >= asked + 3);
         beacon.plug();
         wait_for_state(&*running, BluetoothAdvertising::Advertising);
+        // A link that brought a fabric needs no explanation, however short it was.
+        beacon.read_batteries(true);
         block_on_within(
             controller.commission_with(
                 PairingTarget::Code(right.qr_text.clone()),
@@ -861,6 +925,12 @@ mod between_two_nodes {
                 "`{expected}` is not in the log"
             );
         }
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("doc/pairing-over-bluetooth.md")),
+            "a pairing that worked is explained as one that failed"
+        );
         // The handshake that failed over Bluetooth is counted for the window, by the count
         // that closes the window at twenty, whichever way they came.
         assert!(

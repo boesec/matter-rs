@@ -303,6 +303,17 @@ pub trait Announced: Send + Sync {
     /// end it. [`CentralEvent::Unsubscribed`] follows when it was subscribed.
     fn release(&self, central: &str) -> RadioFuture<'_, ()>;
 
+    /// Whether the Bluetooth service of this machine, by itself, read the battery level of
+    /// the commissioner `central`, whose connection ended just now.
+    ///
+    /// Matter asks for nothing of the kind. A phone that gives its battery level only to
+    /// what is paired with it over Bluetooth refuses, the system asks for that pairing, and
+    /// ends the connection when it is refused. `false` where the radio cannot tell.
+    fn read_battery_of(&self, central: &str) -> RadioFuture<'_, bool> {
+        let _ = central;
+        Box::pin(async { Ok(false) })
+    }
+
     /// Takes the advertisement and the service away and waits until they are gone. They
     /// are taken away as well when the future is dropped before that.
     fn stop(self: Box<Self>) -> RadioFuture<'static, ()>;

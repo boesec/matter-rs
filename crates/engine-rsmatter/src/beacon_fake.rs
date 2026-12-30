@@ -134,6 +134,8 @@ struct Sky {
     /// Why the adapter cannot be used, when it cannot.
     fault: Mutex<Option<BluetoothFault>>,
     spot: Mutex<Option<Arc<Spot>>>,
+    /// Whether the system reads the battery level of whoever connects.
+    reads_battery: AtomicBool,
     /// How many times the node asked to be put on the air.
     asked: AtomicUsize,
     spots: AtomicU32,
@@ -166,6 +168,7 @@ impl FakeBeacon {
             sky: Arc::new(Sky {
                 fault: Mutex::new(None),
                 spot: Mutex::new(None),
+                reads_battery: AtomicBool::new(false),
                 asked: AtomicUsize::new(0),
                 spots: AtomicU32::new(0),
                 dropped: AtomicBool::new(false),
@@ -218,6 +221,11 @@ impl FakeBeacon {
     /// instead of stopping it.
     pub(crate) fn dropped(&self) -> bool {
         self.sky.dropped.load(Ordering::SeqCst)
+    }
+
+    /// From now on the system reads the battery level of whoever connects, or no longer.
+    pub(crate) fn read_batteries(&self, reads: bool) {
+        self.sky.reads_battery.store(reads, Ordering::SeqCst);
     }
 
     /// How many times the node asked to be put on the air.
@@ -322,6 +330,10 @@ impl Announced for FakeAnnounced {
             self.spot.unsubscribe(&central);
             Ok(())
         })
+    }
+
+    fn read_battery_of(&self, _central: &str) -> RadioFuture<'_, bool> {
+        Box::pin(async { Ok(self.sky.reads_battery.load(Ordering::SeqCst)) })
     }
 
     fn stop(mut self: Box<Self>) -> RadioFuture<'static, ()> {

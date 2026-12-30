@@ -13,8 +13,8 @@ features or versions.
   `matter-rs commissioning --help`), or use the ecosystem's own sharing feature.
 - On a terminal `matter-rs pairing-info` draws the QR code; scan it. For a machine that is
   paired [over Bluetooth](pairing-over-bluetooth.md#the-pairing-code) this matters: only the QR
-  code says to look there, and typing the 11 digits was seen to fail once, with a Pixel and
-  Google Home.
+  code says to look there, and typing the 11 digits was seen to fail both times it was tried,
+  with a Pixel and Google Home, where the QR code worked at once.
 - Only one commissioning window can be open at a time. Close the bridge's own window
   (`matter-rs commissioning close`) before using an ecosystem's sharing feature.
 
@@ -74,6 +74,11 @@ features or versions.
 
 ## Apple Home
 
+- Over Bluetooth, an iPad paired the bridge with the QR code after one setting of BlueZ was
+  changed. Without it Apple Home says "unable to connect to network" about a second after it has
+  found the bridge: see
+  [An iPhone or iPad](pairing-over-bluetooth.md#an-iphone-or-ipad). Typing the 11 digits was
+  not tried there.
 - On 2026-12-27 Apple Home was paired with this bridge. It adds two fabrics: the second one over the
   connection of the first, right after it. Count two places for it (see above).
 - Before the iPad and the HomePod of that home were updated, the pairing failed: the second fabric

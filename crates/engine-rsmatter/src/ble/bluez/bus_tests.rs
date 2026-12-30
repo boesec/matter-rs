@@ -290,6 +290,10 @@ fn answer(call: &Message, device: &mut Device) -> Message {
             device.disconnects += 1;
             answer.build(&())
         }
+        "Get" if asks_for(call, "UUIDs") => {
+            let path = header.path().expect("a call has a path");
+            answer.build(&Variant::from(services_of(path.as_str())))
+        }
         "Get" => answer.build(&Variant::from(247_u16)),
         _ => answer.build(&()),
     }
@@ -306,6 +310,23 @@ fn properties<const N: usize>(
             (name.to_owned(), value)
         })
         .collect()
+}
+
+/// The device of a commissioner and the services `BlueZ` read from it.
+const PHONE_PATH: &str = "/org/bluez/hci0/dev_00_00_00_44_44_44";
+const COMPUTER_PATH: &str = "/org/bluez/hci0/dev_00_00_00_55_55_55";
+const UNREAD_PATH: &str = "/org/bluez/hci0/dev_00_00_00_66_66_66";
+const BATTERY: &str = "0000180f-0000-1000-8000-00805f9b34fb";
+const DEVICE_INFORMATION: &str = "0000180a-0000-1000-8000-00805f9b34fb";
+
+fn services_of(path: &str) -> Vec<String> {
+    let services: &[&str] = match path {
+        PHONE_PATH => &[DEVICE_INFORMATION, BATTERY],
+        COMPUTER_PATH => &[DEVICE_INFORMATION],
+        // A BlueZ with the setting that keeps it from reading lists nothing.
+        _ => &[],
+    };
+    services.iter().map(ToString::to_string).collect()
 }
 
 type Objects = HashMap<OwnedObjectPath, HashMap<String, HashMap<String, OwnedVariant>>>;
@@ -629,12 +650,44 @@ fn a_connect_that_is_dropped_lets_go_of_the_device() {
     }
 }
 
+/// Whether `call` reads the property `name`.
+fn asks_for(call: &Message, name: &str) -> bool {
+    let asked: Result<(String, String), _> = call.body().deserialize();
+    asked.is_ok_and(|(_, asked)| asked == name)
+}
+
 fn is_call(message: &Message, member: &str) -> bool {
     message.message_type() == Type::MethodCall
         && message
             .header()
             .member()
             .is_some_and(|name| name.as_str() == member)
+}
+
+/// `BlueZ` lists the services of a commissioner where it has read them, and reads the battery
+/// level where it finds one. A device of another adapter is not asked about.
+#[cfg(feature = "ble-advertise")]
+#[test]
+fn a_commissioner_whose_battery_bluez_read_is_told_from_others() {
+    use crate::ble::{Advertisement, Beacon};
+
+    let directory = Directory::new();
+    let _bus = Bus::start(&directory.socket());
+    let radio = directory.radio();
+    let on_air = block_on(radio.advertise(Advertisement {
+        discriminator: 3840,
+        vendor_id: 0xFFF1,
+        product_id: 0x8001,
+    }))
+    .expect("on the air");
+    assert_eq!(block_on(on_air.read_battery_of(PHONE_PATH)), Ok(true));
+    assert_eq!(block_on(on_air.read_battery_of(COMPUTER_PATH)), Ok(false));
+    assert_eq!(block_on(on_air.read_battery_of(UNREAD_PATH)), Ok(false));
+    assert_eq!(
+        block_on(on_air.read_battery_of("/org/bluez/hci1/dev_00_00_00_44_44_44")),
+        Err(RadioError::Disconnected)
+    );
+    assert_eq!(block_on(on_air.stop()), Ok(()));
 }
 
 /// The node says how often it is to be advertised: at the interval the Matter specification
