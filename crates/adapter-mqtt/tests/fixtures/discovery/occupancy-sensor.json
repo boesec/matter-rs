@@ -17,7 +17,7 @@
     },
     {
       "topic": "matter/status/nodes/hall/reachable",
-      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+      "value_template": "{{ 'online' if (value_json.val if value_json is defined else none) is true else 'offline' }}"
     }
   ],
   "availability_mode": "all",
@@ -27,7 +27,7 @@
       "name": null,
       "device_class": "occupancy",
       "state_topic": "matter/status/nodes/hall/1/occupancy",
-      "value_template": "{% set v = value_json.val %}{{ ('ON' if v else 'OFF') if v is boolean else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ ('ON' if v else 'OFF') if v is boolean else None }}",
       "unique_id": "matter-rs_matter_node_7_e1_occupancy"
     }
   }

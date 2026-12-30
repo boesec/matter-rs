@@ -17,7 +17,7 @@
     },
     {
       "topic": "matter/status/nodes/hall/reachable",
-      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+      "value_template": "{{ 'online' if (value_json.val if value_json is defined else none) is true else 'offline' }}"
     }
   ],
   "availability_mode": "all",
@@ -26,7 +26,7 @@
       "platform": "light",
       "name": null,
       "state_topic": "matter/status/nodes/hall/1/on_off",
-      "state_value_template": "{% set v = value_json.val %}{{ ('true' if v else 'false') if v is boolean else None }}",
+      "state_value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ ('true' if v else 'false') if v is boolean else None }}",
       "command_topic": "matter/set/nodes/hall/1/on_off",
       "payload_on": "true",
       "payload_off": "false",

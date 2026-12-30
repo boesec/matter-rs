@@ -1273,6 +1273,11 @@ The [configuration reference](config.md) has every key. Changing one takes a res
 - **Both have the same version:** the file of the folder is used, and nothing is downloaded.
   Otherwise the higher version wins. `update list` and `update status` show the source of what
   was found.
+- **A file of the folder is judged by its own header.** What the ledger says about the same
+  version does not count for it. Vendors may state the lowest version an update can be applied
+  to in the ledger only and not in the file (Eve does), and then a file in the folder is
+  offered to a device that is older than that. For such a device leave the file out and let the
+  ledger find the version, or install the one in between first.
 - **Which version is found.** The highest one that is newer than what the device runs, that
   the vendor has not withdrawn, that can be applied to the version the device runs, and that
   has a usable file. The ledger's newest entry is not always that one: where it has no file or
@@ -1332,13 +1337,14 @@ whether the device had already taken it. It can be asked for again.
 
 ### Which devices get updates this way
 
-Entering update files in the ledger is up to each vendor, and many do not. A sample of the
-public ledger from December 2026, looking at the newest software version of each product:
+Entering update files in the ledger is up to each vendor, and many do not. The public ledger
+on 30 December 2026, looking at the newest software version of each product (all products of
+IKEA and Eve, a sample of the others):
 
 | Vendor | Products looked at | Newest version has an update file |
 |---|---|---|
-| IKEA | 8 | 2 |
-| Eve | 8 | 3 |
+| IKEA | 41 | 27 |
+| Eve | 33 | 20 |
 | TP-Link (the plugs Tapo P100M and P110M) | 11 | 0 |
 | Signify (Philips Hue) | 8 | 0 |
 | Aqara | 8 | none of them lists a software version at all |

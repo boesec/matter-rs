@@ -55,6 +55,9 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Property-based tests of the engine facade and of the MQTT transforms (dev-dependency only).
 proptest = "1.6"
+# Renders the templates of the Home Assistant discovery messages in the tests of the MQTT
+# adapter, with undefined members as errors (dev-dependency only). Nothing else here reads Jinja.
+minijinja = { version = "3.1", features = ["serde"] }
 # The MQTT client of the MQTT adapter, on tokio. Its default features are off; the adapter's
 # feature `tls` enables `use-rustls-no-provider` and hands rumqttc a rustls client configuration
 # of its own (see below), so rumqttc's PEM parsing and crypto provider selection are never used.

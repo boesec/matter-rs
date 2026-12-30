@@ -17,7 +17,7 @@
     },
     {
       "topic": "matter/status/nodes/hall/reachable",
-      "value_template": "{{ 'online' if value_json.val is true else 'offline' }}"
+      "value_template": "{{ 'online' if (value_json.val if value_json is defined else none) is true else 'offline' }}"
     }
   ],
   "availability_mode": "all",
@@ -29,7 +29,7 @@
       "state_class": "measurement",
       "unit_of_measurement": "°C",
       "state_topic": "matter/status/nodes/hall/1/temperature",
-      "value_template": "{% set v = value_json.val %}{{ ((v / 100) | round(2)) if v is number else None }}",
+      "value_template": "{% set v = (value_json.val if value_json is defined else none) %}{{ ((v / 100) | round(2)) if v is number else None }}",
       "unique_id": "matter-rs_matter_node_7_e1_temperature"
     }
   }
