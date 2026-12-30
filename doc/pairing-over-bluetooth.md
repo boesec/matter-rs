@@ -145,9 +145,9 @@ The service writes a warning into its log when it sees the case (`journalctl -u 
 "the Bluetooth connection to a commissioner ended after 1.0 s, before the pairing was complete".
 
 **What the setting costs.** BlueZ no longer looks at what a device offers that connects to this
-machine by itself. Nothing changes for devices this machine connects to, so a matter-rs
-[controller](controller.md#bluetooth) on it still commissions over Bluetooth. A machine that does nothing
-else with Bluetooth loses nothing. To know otherwise:
+machine by itself. Nothing changes for devices this machine connects to at a request, so a
+matter-rs [controller](controller.md#bluetooth) on it still commissions over Bluetooth. A
+machine that does nothing else with Bluetooth loses nothing. To know otherwise:
 
 - A phone that plays music to this machine may offer less remote control. The narrower setting
   `Client = false` in the section `[GATT]` leaves classic Bluetooth, audio among it, as it is and
