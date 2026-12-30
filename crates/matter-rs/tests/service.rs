@@ -835,7 +835,7 @@ fn device(id: &str) -> String {
 
 /// An MQTT adapter instance `home` on a broker address nothing listens on: the adapter
 /// bridges its devices and keeps trying to connect.
-#[cfg(feature = "adapter-mqtt")]
+#[cfg(all(feature = "adapter-mqtt", any(unix, feature = "mgmt-api")))]
 const ADAPTER_HOME: &str = "\n[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:1\"\n";
 
 /// `SIGHUP` reloads the configuration: a new device is bridged, an invalid file changes
