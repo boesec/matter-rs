@@ -450,10 +450,12 @@ impl Builder<'_> {
             nodes::node_topic(&self.device.topic, UPDATE)
         );
         let value = self.value();
-        // A member that is not known is left out: Home Assistant refuses a null there.
+        // A member that is not known is left out: Home Assistant refuses a null there. Not
+        // every version comes with its text (`newer` and `in_progress` have the number only),
+        // and Home Assistant logs a warning for a member that is read and not there.
         let state = [
-            "{% macro name(v) %}{{ v.version_string ~ ' (' ~ v.version ~ ')' if v.version_string \
-             else v.version }}{% endmacro %}",
+            "{% macro name(v) %}{{ v.version_string ~ ' (' ~ v.version ~ ')' \
+             if v.version_string is defined and v.version_string else v.version }}{% endmacro %}",
             &format!("{{% set u = {value} %}}"),
             "{% set r = u.in_progress %}",
             "{% set n = u.found or u.newer or \

@@ -64,6 +64,8 @@ rumqttd = { workspace = true }
 # `test-util` pauses the clock in the unit tests of the statistics.
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util", "test-util"] }
 proptest = { workspace = true }
+# Evaluates the templates of the discovery messages as Home Assistant does.
+minijinja = { workspace = true }
 toml = { workspace = true }
 
 [lints]
