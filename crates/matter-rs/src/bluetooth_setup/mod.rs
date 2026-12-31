@@ -6,7 +6,7 @@
 //! no service of ours, and neither the service nor the package ever runs it.
 //!
 //! - [`conf`] knows the text of the file: what is set, and what was there before.
-//! - [`file`] reads and replaces the file.
+//! - [`mod@file`] reads and replaces the file.
 //! - This module has the commands: what they say, the question, the restart of `BlueZ`.
 
 use std::io::{self, IsTerminal as _, Write};

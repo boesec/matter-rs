@@ -195,8 +195,8 @@ The command takes a setting made by hand for what it is: it has nothing to chang
 
 ### What the setting costs
 
-BlueZ no longer looks at what a device offers that connects to this
-machine by itself. Nothing changes for devices this machine connects to at a request, so a
+With `ReverseServiceDiscovery = false` BlueZ no longer looks at what a device offers that connects
+to this machine by itself. Nothing changes for devices this machine connects to at a request, so a
 matter-rs [controller](controller.md#bluetooth) on it still commissions over Bluetooth. A
 machine that does nothing else with Bluetooth loses nothing. To know otherwise:
 
@@ -213,7 +213,8 @@ machine that does nothing else with Bluetooth loses nothing. To know otherwise:
   it.
 
 The setting is needed for pairing over Bluetooth only. It can be taken back once the bridge is
-paired (`sudo matter-rs bluetooth undo`), and is needed again for the next iPhone or iPad that pairs it over Bluetooth.
+paired (`sudo matter-rs bluetooth undo`), and is needed again for the next iPhone or iPad that
+pairs it over Bluetooth.
 
 ## A machine with wpa_supplicant
 
