@@ -307,13 +307,10 @@ fn both_routes_in(mode: &str) {
     let _ = fs::remove_dir_all(&directory);
 }
 
+/// One mode after the other: at the same time two bridges with one pairing code would be found.
 #[test]
-fn a_bridge_lists_its_ecosystems_and_leaves_them() {
+fn both_routes_list_the_ecosystems_and_leave_them_in_both_modes() {
     both_routes_in("bridge");
-}
-
-#[test]
-fn a_controller_does_too_and_keeps_its_own_fabric() {
     both_routes_in("controller");
 }
 
