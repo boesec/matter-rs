@@ -578,8 +578,9 @@ impl Advertiser {
                 "the Bluetooth connection to a commissioner ended after {}.{} s, before the \
                  pairing was complete. If it is an iPhone or iPad, the Bluetooth service of \
                  this machine (BlueZ) is the reason and it ends every time: BlueZ reads the \
-                 battery level, the phone refuses. The remedy is a setting of BlueZ, see \"An \
-                 iPhone or iPad\" in doc/pairing-over-bluetooth.md",
+                 battery level, the phone refuses. The remedy, once and as root on this \
+                 machine: `matter-rs bluetooth setup`, see \"An iPhone or iPad\" in \
+                 doc/pairing-over-bluetooth.md",
                 lasted.as_millis() / 1000,
                 lasted.as_millis() % 1000 / 100,
             );
