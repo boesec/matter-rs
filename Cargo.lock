@@ -2629,6 +2629,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "matter-rs-update-image"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "p256",
+ "proptest",
+ "sha2 0.11.1",
+ "zeroize",
+]
+
+[[package]]
 name = "matter-rs-xtask"
 version = "0.0.0"
 dependencies = [

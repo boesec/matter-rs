@@ -1,0 +1,44 @@
+[package]
+name = "matter-rs-update-image"
+description = "The signed update image of matter-rs: its format, its verification and, for the release tooling, its signing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+# Building and signing an image, and making a key pair: for the release tooling and the tests
+# only. A program that installs updates is built without it and contains no signing code.
+sign = ["dep:zeroize", "dep:getrandom"]
+
+[dependencies]
+# ECDSA over P-256 with SHA-256, signing and verifying. The version rs-matter's cryptography is
+# built on, so no new crate is linked; `sha2` is the hash function behind it and gives the
+# digest of the package.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+sha2 = { version = "0.11", default-features = false }
+# Wipes a private key and its text form when they are dropped. Already in the dependency
+# graph through `p256`.
+zeroize = { version = "1.9", default-features = false, features = ["alloc"], optional = true }
+# The random bytes of a new private key, from the operating system.
+getrandom = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[[test]]
+name = "known_answer"
+required-features = ["sign"]
+
+[[test]]
+name = "properties"
+required-features = ["sign"]
+
+[[test]]
+name = "key_change"
+required-features = ["sign"]
+
+[lints]
+workspace = true

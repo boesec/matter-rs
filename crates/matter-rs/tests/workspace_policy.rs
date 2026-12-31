@@ -47,6 +47,7 @@ fn workspace_has_every_expected_crate() {
         "matter-rs-ui",
         "matter-rs-ui-core",
         "matter-rs-ui-app",
+        "matter-rs-update-image",
         "matter-rs",
     ] {
         assert!(
