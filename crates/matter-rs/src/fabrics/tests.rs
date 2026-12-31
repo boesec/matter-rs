@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,9 +16,12 @@ use crate::commissioning::tests::bridge;
 #[path = "../../tests/common/ecosystem.rs"]
 mod ecosystem;
 
-/// A fresh directory for one test, removed when the value is dropped.
+/// A fresh directory for one test, removed when the value is dropped. For the tests of the files,
+/// which only Unix has.
+#[cfg(unix)]
 pub(crate) struct Scratch(PathBuf);
 
+#[cfg(unix)]
 impl Scratch {
     pub(crate) fn new(name: &str) -> Self {
         let path =
@@ -32,6 +36,7 @@ impl Scratch {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
