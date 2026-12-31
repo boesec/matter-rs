@@ -106,6 +106,7 @@ run fuzz-matter-rs check --config "build.warnings='deny'" \
 run fuzz-ble-proxy check --manifest-path crates/ble-proxy/fuzz/Cargo.toml --bins
 run fuzz-thread-radio check --manifest-path crates/thread-radio/fuzz/Cargo.toml --bins
 run fuzz-update-image check --manifest-path crates/update-image/fuzz/Cargo.toml --bins
+run fuzz-updater check --manifest-path crates/updater/fuzz/Cargo.toml --bins
 # The no_std tier must build without the standard library; the target comes from
 # rust-toolchain.toml and needs no linker for `cargo check`. Warnings fail these two steps
 # through cargo's `build.warnings`, which unlike RUSTFLAGS rebuilds nothing when it changes.

@@ -1,0 +1,35 @@
+[package]
+name = "matter-rs-updater-fuzz"
+description = "Fuzz targets of the update helper: its readers, and its steps against arbitrary offers, run with cargo-fuzz."
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+matter-rs-updater = { path = ".." }
+matter-rs-update-image = { path = "../../update-image", features = ["sign"] }
+
+# A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
+# out of the main workspace (which also lists it under `exclude`). See
+# `crates/config/fuzz/README.md` for how the fuzz crates are run, locally and in CI.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "updater_readers"
+path = "fuzz_targets/updater_readers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "updater_offer"
+path = "fuzz_targets/updater_offer.rs"
+test = false
+doc = false
+bench = false

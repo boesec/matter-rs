@@ -2640,6 +2640,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "matter-rs-updater"
+version = "0.0.0"
+dependencies = [
+ "matter-rs-update-image",
+ "rustix",
+ "serde_json",
+]
+
+[[package]]
 name = "matter-rs-xtask"
 version = "0.0.0"
 dependencies = [

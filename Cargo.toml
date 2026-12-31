@@ -3,8 +3,8 @@ resolver = "3"
 members = ["crates/*"]
 # The fuzz crates of the config parser, the MQTT adapter, the web UI's forms, the readers of
 # attestation roots, the device attestation check, the records of the node registry, the
-# BLE proxy protocol, the settings of the Thread radio and the update image are built by
-# `cargo fuzz` on their own (nightly, Linux) and are not part of the normal build.
+# BLE proxy protocol, the settings of the Thread radio, the update image and the update helper
+# are built by `cargo fuzz` on their own (nightly, Linux) and are not part of the normal build.
 exclude = [
     "crates/config/fuzz",
     "crates/adapter-mqtt/fuzz",
@@ -17,6 +17,7 @@ exclude = [
     "crates/ble-proxy/fuzz",
     "crates/thread-radio/fuzz",
     "crates/update-image/fuzz",
+    "crates/updater/fuzz",
 ]
 
 [workspace.package]

@@ -1,0 +1,42 @@
+[package]
+name = "matter-rs-updater"
+description = "The helper that installs a signed update of matter-rs: takes the file the service offers, verifies it, installs the package, watches the new version and goes back when it does not start."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[features]
+# Builds a second program, `matter-rs-update-test-build`, for the tests of the installation
+# itself and never for a release: it also trusts the public key its build was given in
+# `MATTER_RS_UPDATE_TEST_KEY` at compile time, takes shorter waiting times from its
+# environment and can be told to stop after a step. It says "TEST BUILD" in its status file
+# and its log. The program `matter-rs-update` is the same with and without this feature: it
+# trusts a key only when it is in the list of release keys.
+insecure-test-build = []
+
+[[bin]]
+name = "matter-rs-update"
+path = "src/main.rs"
+
+[[bin]]
+name = "matter-rs-update-test-build"
+path = "src/test_build.rs"
+required-features = ["insecure-test-build"]
+
+[dependencies]
+matter-rs-update-image = { workspace = true }
+
+# The helper runs on Linux only: it opens what the service wrote with `openat2`, which exists
+# there and nowhere else. On another system the crate builds to its platform-neutral parts.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+matter-rs-update-image = { workspace = true, features = ["sign"] }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

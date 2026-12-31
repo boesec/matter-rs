@@ -42,7 +42,8 @@ const WORKSPACE_PREFIX: &str = "matter-rs";
 /// development tasks (`xtask`) build and run the binaries as processes; the only workspace
 /// crates they name are the update image, which they build and check, and the facade for the
 /// header of a Matter OTA image. The update image itself depends on nothing here: a program
-/// that installs updates is built from it alone. The Bluetooth proxy (`ble-proxy`) is named by the management API, which
+/// that installs updates is built from it alone, and the update helper (`updater`) is that
+/// program: it runs as root and names nothing else. The Bluetooth proxy (`ble-proxy`) is named by the management API, which
 /// serves its route, and by the binary, which makes it the engine's radio; the UI serves no
 /// such route and does not name it. The logic of the web UI (`ui-core`) and its browser application (`ui-app`)
 /// are compiled for the browser and depend on nothing of the service; the UI crate and the
@@ -50,6 +51,7 @@ const WORKSPACE_PREFIX: &str = "matter-rs";
 const RULES: &[(&str, &[&str])] = &[
     ("matter-rs-engine", &[]),
     ("matter-rs-update-image", &[]),
+    ("matter-rs-updater", &["matter-rs-update-image"]),
     (
         "matter-rs-xtask",
         &["matter-rs-update-image", "matter-rs-engine"],
