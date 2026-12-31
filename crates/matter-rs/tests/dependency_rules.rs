@@ -39,9 +39,10 @@ const WORKSPACE_PREFIX: &str = "matter-rs";
 /// may name in `[dependencies]`, `[dev-dependencies]` or `[build-dependencies]`. Crates that do
 /// not exist yet are listed so that the rule is in place when they come. The engine
 /// implementation is reserved for the binary: only the service wires an engine in. The
-/// development tasks (`xtask`) build and run the binaries as processes and depend on no
-/// workspace crate. The update image depends on nothing here either: a program that installs
-/// updates is built from it alone. The Bluetooth proxy (`ble-proxy`) is named by the management API, which
+/// development tasks (`xtask`) build and run the binaries as processes; the only workspace
+/// crates they name are the update image, which they build and check, and the facade for the
+/// header of a Matter OTA image. The update image itself depends on nothing here: a program
+/// that installs updates is built from it alone. The Bluetooth proxy (`ble-proxy`) is named by the management API, which
 /// serves its route, and by the binary, which makes it the engine's radio; the UI serves no
 /// such route and does not name it. The logic of the web UI (`ui-core`) and its browser application (`ui-app`)
 /// are compiled for the browser and depend on nothing of the service; the UI crate and the
@@ -49,7 +50,10 @@ const WORKSPACE_PREFIX: &str = "matter-rs";
 const RULES: &[(&str, &[&str])] = &[
     ("matter-rs-engine", &[]),
     ("matter-rs-update-image", &[]),
-    ("matter-rs-xtask", &[]),
+    (
+        "matter-rs-xtask",
+        &["matter-rs-update-image", "matter-rs-engine"],
+    ),
     (ENGINE_RSMATTER, &["matter-rs-engine"]),
     ("matter-rs-bridge", &["matter-rs-engine"]),
     ("matter-rs-controller", &["matter-rs-engine"]),

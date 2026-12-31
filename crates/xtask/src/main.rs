@@ -2,9 +2,10 @@
 //!
 //! Run as `cargo xtask <task>` through the alias in `.cargo/config.toml`. A task works on the
 //! checkout the current directory is in (a subdirectory is fine) and refuses outside of one;
-//! where the program was compiled does not matter. The crate depends on
-//! no workspace crate: it builds and runs the workspace's binaries as processes, so that it
-//! measures exactly what a user builds.
+//! where the program was compiled does not matter. It builds and runs the workspace's
+//! binaries as processes, so that it measures exactly what a user builds; the only workspace
+//! crates it is linked with are the update image and, for the header of a Matter OTA image,
+//! the engine facade.
 //!
 //! # `cargo xtask footprint`
 //!
@@ -46,6 +47,23 @@
 //!
 //! Exit codes: 0 when the bundle was written (or, with `--check`, is current), 1 when the
 //! build failed or the committed bundle differs, 2 on wrong usage.
+//!
+//! # `cargo xtask update-image`
+//!
+//! `build` wraps a package into a signed update image: a Matter OTA image file whose payload
+//! is a manifest, its signature and the package (crate `matter-rs-update-image`). The private
+//! key comes from the environment variable `MATTER_RS_UPDATE_SIGNING_KEY`, never from an
+//! argument; without it nothing is written. `verify` checks an image against the release keys
+//! in the source, or, for a dry run, against a public key file named with `--test-key`.
+//!
+//! # `cargo xtask update-key`
+//!
+//! `new <directory>` makes a key pair for signing update images. The directory must be
+//! outside of every git repository; the private key is written into a file only its owner
+//! can read and is never shown, and no file is overwritten.
+//!
+//! Exit codes of both: 0 on success, 1 when the task failed or an image is refused, 2 on
+//! wrong usage.
 
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -57,6 +75,7 @@ mod measure;
 mod report;
 mod scale;
 mod ui;
+mod update;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -89,6 +108,16 @@ enum Task {
     /// Rebuild the generated files of the web UI's bundle (crates/ui/assets) from the sources
     /// of the browser application; needs the wasm32 target and the wasm-bindgen command.
     Ui(UiArgs),
+    /// Build a signed update image from a package, or check one.
+    UpdateImage {
+        #[command(subcommand)]
+        task: update::ImageTask,
+    },
+    /// Make a key pair for signing update images.
+    UpdateKey {
+        #[command(subcommand)]
+        task: update::KeyTask,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -147,6 +176,20 @@ fn main() -> ExitCode {
             Ok(false) => ExitCode::FAILURE,
             Err(message) => {
                 eprintln!("ui: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Task::UpdateImage { task } => match update::image(&task) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("update-image: {message}");
+                ExitCode::FAILURE
+            }
+        },
+        Task::UpdateKey { task } => match update::key(&task) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("update-key: {message}");
                 ExitCode::FAILURE
             }
         },

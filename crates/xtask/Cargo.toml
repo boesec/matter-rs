@@ -1,6 +1,6 @@
 [package]
 name = "matter-rs-xtask"
-description = "Development tasks of the matter-rs workspace, run as `cargo xtask <task>`: the footprint measurement against the budgets in footprint.toml."
+description = "Development tasks of the matter-rs workspace, run as `cargo xtask <task>`: the footprint measurement against the budgets in footprint.toml, the bundle of the web UI, and the signed update image with its keys."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,9 @@ license.workspace = true
 authors.workspace = true
 publish = false
 
-# Tooling only: it builds and runs the workspace's binaries as processes and depends on no
-# workspace crate (see ARCHITECTURE.md).
+# Tooling only: it builds and runs the workspace's binaries as processes. The only workspace
+# crates it depends on are the update image, which it builds, signs and checks, and the engine
+# facade for the header of a Matter OTA image (see ARCHITECTURE.md).
 [[bin]]
 name = "xtask"
 path = "src/main.rs"
@@ -19,6 +20,10 @@ clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
+# The signed update image: `update-image build` and `verify`, `update-key new`.
+matter-rs-update-image = { workspace = true, features = ["sign"] }
+# The header of a Matter OTA image file, which wraps the signed payload.
+matter-rs-engine = { workspace = true, features = ["std", "controller"] }
 
 [lints]
 workspace = true
