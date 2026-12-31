@@ -94,6 +94,9 @@ impl Browser {
             .args(["--headless", "--no-remote", "--marionette", "--profile"])
             .arg(&profile)
             .env("HOME", directory)
+            // The browser loads the smart card module at its start, which would wait for the
+            // daemon of this machine, also one that does not answer. There is none here.
+            .env("PCSCLITE_CSOCK_NAME", directory.join("no-pcscd"))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
