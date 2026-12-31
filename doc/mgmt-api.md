@@ -53,6 +53,7 @@ behind a reverse proxy that adds TLS. The token travels in clear text.
 | `GET /status`, `/devices`, `/pairing`, `/config`, `/config/schema`, `/config/devices-file`, `POST /config/validate`, `/config/devices-file/validate` | open to clients on the same machine | token |
 | `GET /pairing/code` | `403 token_required` | token |
 | `POST /pairing/window`, `DELETE /pairing/window` | `403 token_required` | token |
+| `GET /pairing/fabrics`, `DELETE /pairing/fabrics/{index}` | `403 token_required` | token |
 | `PUT /config`, `PUT /config/devices-file` | `403 token_required` | token |
 | `POST /config/reload` | `403 token_required` | token |
 | `GET /controller`, `/controller/nodes` | open to clients on the same machine | token |
@@ -95,6 +96,8 @@ body may be at most 256 KiB (`413 body_too_large`).
 | `GET /pairing/code` | `qr_payload` and `manual_code`. Always needs the token. `404 pairing_code_unknown` when the node has only the verifier of its passcode (`[node.passcode_verifier]`): the codes are then where the passcode was made |
 | `POST /pairing/window` | Body (optional): `{"minutes": 15}` (3 to 15). Opens the commissioning window of the node; `minutes` and `replaced`, never a code. Always needs the token |
 | `DELETE /pairing/window` | Closes it; `closed` says whether one was open. Always needs the token |
+| `GET /pairing/fabrics` | `fabrics`: the ecosystems the bridge is paired with ([below](#the-ecosystems-of-the-bridge)). Always needs the token |
+| `DELETE /pairing/fabrics/{index}?vendor_id=&fabric_id=` | Takes the bridge out of one; `removed` is the entry that is gone. Always needs the token |
 | `GET /config` | The configuration file as `toml` text and as `config` JSON, with every secret replaced by `"<redacted>"`, and its entity tag (`etag`, also the `ETag` header) |
 | `POST /config/validate` | Body: the TOML text. `valid` and the `diagnostics` (file, severity, line, column, message) the loader reports; nothing is written |
 | `PUT /config` | Body: the TOML text; header `If-Match` with the entity tag. Validates, then replaces the file |
@@ -134,18 +137,18 @@ Every error has the same shape; `error` is a stable code, `message` is for peopl
 
 | Status | Codes |
 |---|---|
-| `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (an id in the path, the body or a member of it is unusable), `confirmation_missing` (the removal of an administrator without its vendor id and fabric id, the deletion of a group, the forming or leaving of a Thread network, or forgetting the one the Thread radio is on, without `confirm`) |
+| `400` | `bad_request` (the body is not UTF-8 text or cannot be read), `invalid_request` (an id in the path, the body or a member of it is unusable), `confirmation_missing` (the removal of an administrator or of a fabric of the node without its vendor id and fabric id, the deletion of a group, the forming or leaving of a Thread network, or forgetting the one the Thread radio is on, without `confirm`) |
 | `401` | `unauthorized` |
 | `403` | `token_required`, `not_local`, `host_not_allowed` |
-| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `pairing_code_unknown`, `unknown_node`, `unknown_commissioning`, `unknown_admin`, `unknown_group`, `unknown_member` |
-| `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `topic_taken` (another node, or another group, has the topic name), `too_many_groups`, `group_full`, `groups_not_enabled` (the record of the groups cannot be read), `thread_network_changed` (the Thread radio is on another network than the one that is to be left), `update_not_found` (the version is not the firmware update found for the node), `update_in_progress` (there is one firmware update at a time), `no_update` (no update of the node is in progress), `update_not_cancellable` (the device was told to apply its update already) |
+| `404`, `405` | `not_found`, `no_devices_file` (the configuration names none), `method_not_allowed`, `pairing_code_unknown`, `unknown_node`, `unknown_commissioning`, `unknown_admin`, `unknown_fabric`, `unknown_group`, `unknown_member` |
+| `409` | `radio_not_enabled` (no lent Bluetooth radios are accepted), `no_free_fabric` (no place for a further fabric), `reload_refused` (the reloaded file needs more endpoints than the node runs with), `not_controller_mode`, `commissioning_in_progress`, `too_many_nodes`, `window_already_open`, `no_window_open`, `own_fabric`, `admin_changed`, `fabric_changed`, `topic_taken` (another node, or another group, has the topic name), `too_many_groups`, `group_full`, `groups_not_enabled` (the record of the groups cannot be read), `thread_network_changed` (the Thread radio is on another network than the one that is to be left), `update_not_found` (the version is not the firmware update found for the node), `update_in_progress` (there is one firmware update at a time), `no_update` (no update of the node is in progress), `update_not_cancellable` (the device was told to apply its update already) |
 | `412` | `config_changed`, `devices_file_changed`, `exposure_changed` (the answer carries the current `ETag`) |
 | `413` | `body_too_large` |
 | `422` | `invalid_config`, `invalid_devices_file` (with `diagnostics`), `invalid_pairing_code`, `network_credentials_missing` (a device needs a network and none was given), `no_groups_cluster` (the endpoint serves no groups) |
 | `428` | `if_match_required` |
 | `500` | `config_unreadable`, `config_not_shown`, `config_not_written`, `devices_file_unreadable`, `devices_file_not_shown`, `devices_file_not_written`, `internal`, `storage` (the controller could not write its state) |
 | `502` | `device_refused` (a device of the controller answered and refused), `network_refused` (a device could not join the network it was given) |
-| `503` | `pairing_code_unavailable`, `window_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy`, `bluetooth_unavailable` (with `reason`: Bluetooth was asked for alone and cannot be used), `too_many_radios` (as many machines as may lend their Bluetooth radio are connected), `network_unavailable` (no interface to send a group message on) |
+| `503` | `pairing_code_unavailable`, `window_unavailable`, `fabrics_unavailable`, `reload_unavailable`, `controller_unavailable`, `stopping`, `busy`, `bluetooth_unavailable` (with `reason`: Bluetooth was asked for alone and cannot be used), `too_many_radios` (as many machines as may lend their Bluetooth radio are connected), `network_unavailable` (no interface to send a group message on) |
 | `504` | `timeout` (the controller did not answer in time), `node_unreachable` (a device of the controller did not answer), `device_not_found` (no device with the pairing code's discriminator answered) |
 
 Error messages and diagnostics never contain a secret.
@@ -169,7 +172,8 @@ curl -s -H "$auth" -X DELETE $api/pairing/window                     # {"closed"
 - **An open window is replaced**, whoever opened it, so that the time counts from the request.
 - **No free place.** When the node is part of as many fabrics as it has places for
   (`fabric_count` and `max_fabrics` of `GET /pairing`), opening is refused with
-  `409 no_free_fabric`: nobody could join. Remove the node from an ecosystem first.
+  `409 no_free_fabric`: nobody could join. Take the node out of an ecosystem first
+  ([below](#the-ecosystems-of-the-bridge)).
 - **The state is the node's.** `GET /pairing` says what is open now, whoever opened or closed
   it: this API, the command line, MQTT, a controller, a commissioning that succeeded, or the
   time that is up.
@@ -181,6 +185,47 @@ curl -s -H "$auth" -X DELETE $api/pairing/window                     # {"closed"
 | `window_seconds_left` | How long the window stays open. Known for the windows the service opened (API, command line, signal, MQTT); `null` without a window, for the window a node without a fabric opens by itself when it starts, and for one a controller opened |
 
 `$api` and `$auth` are those of the next section.
+
+## The ecosystems of the bridge
+
+Every ecosystem the bridge is paired with put it into a fabric. `GET /pairing/fabrics` lists
+them, and `DELETE /pairing/fabrics/{index}` takes the bridge out of one, in bridge and in
+controller mode. `matter-rs fabrics list` and `matter-rs fabrics remove` do the same on the
+machine itself.
+
+```sh
+curl -s -H "$auth" $api/pairing/fabrics
+# {"fabrics":[{"fabric_index":1,"vendor_id":24582,"vendor_name":"Google",
+#              "fabric_id":"00000000000011AA","label":"","ours":false}]}
+curl -s -H "$auth" -X DELETE "$api/pairing/fabrics/1?vendor_id=24582&fabric_id=00000000000011AA"
+# {"removed":{"fabric_index":1, ...}}
+```
+
+| Member | Meaning |
+|---|---|
+| `fabric_index` | The index on the node. `null` for the fabric of the service's own controller |
+| `vendor_id` | The vendor id of the ecosystem |
+| `vendor_name` | Its name, for the vendor ids that are known for certain: `Amazon` (4631), `Google` (24582), `Apple Home` (4937), `Apple (keychain)` (4996). `null` for any other |
+| `fabric_id` | The fabric id, 16 hexadecimal digits |
+| `label` | The label the ecosystem gave the fabric: any text, often empty |
+| `ours` | Whether it is the fabric of the service's own controller, which is listed last while the controller runs. `null` when the service cannot tell |
+
+- **Apple makes two entries for one home:** Apple Home and the keychain. To leave Apple, remove
+  both.
+- **The removal is confirmed.** The query repeats the vendor id and the fabric id of the entry.
+  Without them the answer is `400 confirmation_missing`; when the index stands for another fabric
+  by then it is `409 fabric_changed`, and for an index that is not there `404 unknown_fabric`. An
+  index alone would not do, since the node hands a freed one out again.
+- **The ecosystem is not told.** It may go on showing the devices as unreachable until the bridge
+  is removed in its app as well. The other ecosystems keep their connections.
+- **After the last ecosystem** the node is not commissioned any more and opens its commissioning
+  window by itself.
+- **The fabric of the service's own controller** is refused with `409 own_fabric`: without it the
+  controller would lose its devices. The service recognises it by the fabric id it keeps in its
+  state directory. While that id cannot be read, nothing is removed at all
+  (`503 fabrics_unavailable`).
+- Neither the list nor the log holds a key or a code. The log names the index and the vendor id
+  of what was removed.
 
 ## Reading and writing the configuration
 

@@ -39,6 +39,7 @@ pub use radio::LENT_RADIO_PATH;
 #[cfg(feature = "controller")]
 mod controller;
 mod devices_file;
+mod fabrics;
 #[cfg(feature = "ble-proxy")]
 mod radio;
 mod window;
@@ -113,6 +114,20 @@ fn table() -> Vec<Entry> {
             Method::DELETE,
             Access::Token,
             axum::routing::delete(window::close),
+        ),
+        // Who the node is paired with says which ecosystems its owner uses, so the list needs
+        // the token like the removal does.
+        entry(
+            "/pairing/fabrics",
+            Method::GET,
+            Access::Token,
+            get(fabrics::list),
+        ),
+        entry(
+            "/pairing/fabrics/{fabric_index}",
+            Method::DELETE,
+            Access::Token,
+            axum::routing::delete(fabrics::remove),
         ),
         entry("/config", Method::GET, Access::Read, get(get_config)),
         entry("/config", Method::PUT, Access::Token, put(put_config)),
@@ -1236,11 +1251,11 @@ mod tests {
         assert_eq!(
             routes.len(),
             if cfg!(feature = "ble-proxy") {
-                37
+                39
             } else if cfg!(feature = "controller") {
-                34
+                36
             } else {
-                14
+                16
             } + if cfg!(feature = "thread") { 6 } else { 0 }
                 + if cfg!(feature = "thread-radio") { 5 } else { 0 }
                 + if cfg!(feature = "groups") { 8 } else { 0 }
@@ -1270,6 +1285,8 @@ mod tests {
                 "GET /api/v1/pairing/code",
                 "POST /api/v1/pairing/window",
                 "DELETE /api/v1/pairing/window",
+                "GET /api/v1/pairing/fabrics",
+                "DELETE /api/v1/pairing/fabrics/{fabric_index}",
                 "PUT /api/v1/config",
                 "POST /api/v1/config/reload",
                 "PUT /api/v1/config/devices-file"

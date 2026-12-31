@@ -205,9 +205,87 @@ impl fmt::Display for WindowRefusal {
             } => write!(
                 f,
                 "the node is part of {fabrics} fabrics and has places for {max_fabrics}: no \
-                 further ecosystem can add it before it is removed from one of them"
+                 further ecosystem can add it before it is removed from one of them \
+                 (`matter-rs fabrics list`, or the list on the pairing page, shows them)"
             ),
             Self::Unavailable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// A fabric the node itself is part of: an ecosystem the bridge is paired with, or the fabric
+/// of the node's own controller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeFabric {
+    /// The index of the fabric on the node; `None` for the controller's own, whose index the
+    /// engine does not give out.
+    pub fabric_index: Option<u8>,
+    /// The vendor id of the fabric's administrator.
+    pub vendor_id: u16,
+    /// A name for the vendor id, where the service knows one for certain.
+    pub vendor_name: Option<&'static str>,
+    /// The fabric id.
+    pub fabric_id: u64,
+    /// The label the administrator gave the fabric: any text it likes, often empty.
+    pub label: String,
+    /// Whether it is the fabric of the node's own controller; `None` when that cannot be told
+    /// right now.
+    pub ours: Option<bool>,
+}
+
+/// What confirms the removal of the node from a fabric: the ids of the entry, as the list
+/// showed them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FabricConfirmation {
+    /// The vendor id.
+    pub vendor_id: u16,
+    /// The fabric id.
+    pub fabric_id: u64,
+}
+
+/// Why the node was not removed from a fabric, or its fabrics were not listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FabricRefusalKind {
+    /// The vendor id and the fabric id of the entry were not both given.
+    NotConfirmed,
+    /// The node is in no fabric with this index.
+    Unknown,
+    /// The fabric with this index is not the one that was confirmed.
+    Changed,
+    /// The fabric is the one of the node's own controller.
+    Own,
+    /// The fabrics cannot be read or changed right now.
+    Unavailable,
+}
+
+impl FabricRefusalKind {
+    /// The stable code of the refusal.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::NotConfirmed => "confirmation_missing",
+            Self::Unknown => "unknown_fabric",
+            Self::Changed => "fabric_changed",
+            Self::Own => "own_fabric",
+            Self::Unavailable => "fabrics_unavailable",
+        }
+    }
+}
+
+/// A request about the fabrics of the node that was refused: nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FabricRefusal {
+    /// Why.
+    pub kind: FabricRefusalKind,
+    /// Why, for the client. Must not contain a secret.
+    pub message: String,
+}
+
+impl FabricRefusal {
+    fn unavailable(message: &str) -> Self {
+        Self {
+            kind: FabricRefusalKind::Unavailable,
+            message: String::from(message),
         }
     }
 }
@@ -356,6 +434,41 @@ pub trait ManagementSource: Send + Sync + 'static {
             Err(Unavailable(String::from(
                 "this service does not close a commissioning window",
             )))
+        })
+    }
+
+    /// The fabrics the node itself is part of, that of its own controller included. The API
+    /// calls it for clients that presented the token only. The default is a source that does
+    /// not know them.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricRefusal`] when they cannot be read right now.
+    fn fabrics(&self) -> BoxFuture<'_, Result<Vec<NodeFabric>, FabricRefusal>> {
+        Box::pin(async {
+            Err(FabricRefusal::unavailable(
+                "this service does not list the fabrics of its node",
+            ))
+        })
+    }
+
+    /// Takes the node out of the fabric with the index `fabric_index`, if that is still the
+    /// one `confirmation` names; the fabric that was removed. The API calls it for clients
+    /// that presented the token only. The default is a source that removes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`FabricRefusal`] when nothing was removed.
+    fn remove_fabric(
+        &self,
+        fabric_index: u8,
+        confirmation: Option<FabricConfirmation>,
+    ) -> BoxFuture<'_, Result<NodeFabric, FabricRefusal>> {
+        let _ = (fabric_index, confirmation);
+        Box::pin(async {
+            Err(FabricRefusal::unavailable(
+                "this service does not remove its node from a fabric",
+            ))
         })
     }
 
@@ -551,6 +664,20 @@ mod tests {
             refused.to_string(),
             "this service does not close a commissioning window"
         );
+    }
+
+    #[tokio::test]
+    async fn a_source_without_fabrics_says_so() {
+        let refused = Minimal.fabrics().await.expect_err("no fabrics");
+        assert_eq!(
+            refused.message,
+            "this service does not list the fabrics of its node"
+        );
+        let refused = Minimal
+            .remove_fabric(1, None)
+            .await
+            .expect_err("no fabrics");
+        assert_eq!(refused.kind.code(), "fabrics_unavailable");
     }
 
     #[test]

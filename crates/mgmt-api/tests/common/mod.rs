@@ -20,8 +20,9 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use matter_rs_adapter_api::{AdapterId, Health, NodeState, WindowDuration};
 use matter_rs_engine::{BoxFuture, Secret, Window};
 use matter_rs_mgmt_api::{
-    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadReport,
-    Status, Unavailable, WindowRefusal, router,
+    AdapterStatus, Device, DevicePart, FabricConfirmation, FabricRefusal, FabricRefusalKind,
+    ManagementSource, NodeFabric, Pairing, PairingCode, ReloadReport, Status, Unavailable,
+    WindowRefusal, router,
 };
 use serde_json::Value;
 use tower::ServiceExt as _;
@@ -140,6 +141,8 @@ pub struct FakeSource {
     /// What the node does about being paired over Bluetooth; `None` leaves the trait's
     /// default, a node that does not advertise.
     pub bluetooth_pairing: Mutex<Option<matter_rs_mgmt_api::BluetoothPairing>>,
+    /// The fabrics of the node, or why they cannot be read.
+    pub fabrics: Mutex<Result<Vec<NodeFabric>, FabricRefusal>>,
 }
 
 impl FakeSource {
@@ -167,6 +170,7 @@ impl FakeSource {
             reload: None,
             last_reload: Mutex::new(None),
             bluetooth_pairing: Mutex::new(None),
+            fabrics: Mutex::new(Ok(Vec::new())),
         }
     }
 
@@ -186,6 +190,10 @@ impl FakeSource {
         let mut window = self.fake_window();
         window.kind = kind;
         window.seconds_left = seconds_left;
+    }
+
+    pub fn fake_fabrics(&self) -> MutexGuard<'_, Result<Vec<NodeFabric>, FabricRefusal>> {
+        self.fabrics.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn fake_window(&self) -> MutexGuard<'_, FakeWindow> {
@@ -339,6 +347,49 @@ impl ManagementSource for FakeSource {
             let state = self.node_state().expect("a running node");
             self.set_node(Some(state.fabric_count), None, None);
             Ok(state.window_open)
+        })
+    }
+
+    fn fabrics(&self) -> BoxFuture<'_, Result<Vec<NodeFabric>, FabricRefusal>> {
+        Box::pin(async move { self.fake_fabrics().clone() })
+    }
+
+    /// Refuses as the service does.
+    fn remove_fabric(
+        &self,
+        fabric_index: u8,
+        confirmation: Option<FabricConfirmation>,
+    ) -> BoxFuture<'_, Result<NodeFabric, FabricRefusal>> {
+        Box::pin(async move {
+            let refused = |kind| {
+                Err(FabricRefusal {
+                    kind,
+                    message: String::from("nothing was removed"),
+                })
+            };
+            let mut fabrics = self.fake_fabrics();
+            let list = fabrics.as_mut().map_err(|refusal| refusal.clone())?;
+            let Some(confirmed) = confirmation else {
+                return refused(FabricRefusalKind::NotConfirmed);
+            };
+            let is_ours = |fabric: &NodeFabric| {
+                fabric.ours == Some(true) && fabric.fabric_id == confirmed.fabric_id
+            };
+            if list.iter().any(is_ours) {
+                return refused(FabricRefusalKind::Own);
+            }
+            let Some(at) = list
+                .iter()
+                .position(|fabric| fabric.fabric_index == Some(fabric_index))
+            else {
+                return refused(FabricRefusalKind::Unknown);
+            };
+            if (list[at].vendor_id, list[at].fabric_id)
+                != (confirmed.vendor_id, confirmed.fabric_id)
+            {
+                return refused(FabricRefusalKind::Changed);
+            }
+            Ok(list.remove(at))
         })
     }
 

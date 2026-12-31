@@ -208,6 +208,112 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "503":
           $ref: "#/components/responses/WindowUnavailable"
+  /api/v1/pairing/fabrics:
+    get:
+      operationId: listNodeFabrics
+      summary: The fabrics the node itself is part of - the ecosystems the bridge is paired with.
+      description: |
+        One entry for each fabric, in bridge and in controller mode. An ecosystem usually makes
+        one; Apple makes two for one home. While the controller of the service runs, its own
+        fabric is the last entry, marked with `ours`. An entry holds no key, no certificate and
+        no code. Always needs the token.
+      responses:
+        "200":
+          description: The fabrics. The list is empty when the node is not commissioned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [fabrics]
+                properties:
+                  fabrics:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/NodeFabric"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/FabricsUnavailable"
+  /api/v1/pairing/fabrics/{fabric_index}:
+    delete:
+      operationId: removeNodeFabric
+      summary: Takes the node out of a fabric.
+      description: |
+        The request is confirmed: the query repeats the `vendor_id` and the `fabric_id` of the
+        entry as the list showed them, and the entry is removed only when it still has both. A
+        fabric index alone would not do: the node hands a freed index out again.
+
+        The ecosystem is not told. It may go on showing the devices as unreachable until the
+        bridge is removed there as well. After the last ecosystem is removed the node is not
+        commissioned any more and opens its commissioning window by itself. The other fabrics
+        and their subscriptions stay.
+
+        The fabric of the service's own controller is refused. Always needs the token.
+      parameters:
+        - name: fabric_index
+          in: path
+          required: true
+          description: The index of the fabric, as the list names it.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 254
+        - name: vendor_id
+          in: query
+          description: The vendor id of the entry. Part of the confirmation.
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 65535
+        - name: fabric_id
+          in: query
+          description: The fabric id of the entry, in the hexadecimal digits the list gives. Part of the confirmation.
+          schema:
+            type: string
+            pattern: "^(0[xX])?[0-9a-fA-F]{1,16}$"
+      responses:
+        "200":
+          description: The node is no longer part of the fabric.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [removed]
+                properties:
+                  removed:
+                    $ref: "#/components/schemas/NodeFabric"
+        "400":
+          description: |
+            `confirmation_missing`: `vendor_id` or `fabric_id` is not given. Or
+            `invalid_request`. Nothing was removed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: |
+            `unknown_fabric`: the node is in no fabric with this index. Nothing was removed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: |
+            `fabric_changed`: the fabric with this index has another vendor id or fabric id than
+            the ones given. `own_fabric`: it is the fabric of the service's own controller.
+            Nothing was removed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/FabricsUnavailable"
   /api/v1/config:
     get:
       operationId: getConfig
@@ -3066,6 +3172,14 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    FabricsUnavailable:
+      description: |
+        The fabrics of the node cannot be read or changed right now (`fabrics_unavailable`); the
+        message has the reason.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     NotControllerMode:
       description: |
         `not_controller_mode`: the service runs in bridge mode. Set `mode = "controller"` in
@@ -3481,6 +3595,38 @@ components:
           description: |
             Whether the service has the pairing codes. False for a node that was given only the
             verifier of its passcode; `GET /pairing/code` then answers `pairing_code_unknown`.
+    NodeFabric:
+      type: object
+      required: [fabric_index, vendor_id, vendor_name, fabric_id, label, ours]
+      properties:
+        fabric_index:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 254
+          description: |
+            The index of the fabric on the node. Null for the fabric of the service's own
+            controller, which cannot be removed here.
+        vendor_id:
+          type: integer
+          minimum: 0
+          maximum: 65535
+          description: The vendor id of the ecosystem.
+        vendor_name:
+          type: [string, "null"]
+          description: |
+            The name for the vendor id where the service knows it for certain (Amazon, Google,
+            Apple Home, Apple (keychain)); null for any other.
+        fabric_id:
+          type: string
+          description: The fabric id, 16 hexadecimal digits.
+        label:
+          type: string
+          description: The label the ecosystem gave the fabric. Any text, often empty.
+        ours:
+          type: [boolean, "null"]
+          description: |
+            Whether it is the fabric of the service's own controller. Null when the service
+            cannot tell right now; it removes nothing then.
     PairingCode:
       type: object
       required: [qr_payload, manual_code]
