@@ -82,8 +82,9 @@ only, and that works with the setting under [An iPhone or iPad](#an-iphone-or-ip
    boot. (Where `systemd-networkd` runs as well and has an interface configured that gets no
    link, its `systemd-networkd-wait-online` holds the start for up to two minutes.)
 6. Take the machine off the cable. Within a few seconds the node advertises, as long as its
-   commissioning window is open (15 minutes after the start of a node no ecosystem has paired;
-   `sudo matter-rs commissioning open` opens it again).
+   commissioning window is open (for 15 minutes after the start of a node no ecosystem has
+   paired, and after the last ecosystem removed the node; `sudo matter-rs commissioning open`
+   opens it again).
 7. Pair it in the app of the ecosystem as a new device, by scanning the QR code of step 3 (see
    [The pairing code](#the-pairing-code)). The app asks for the Wi-Fi network, or gives the one
    of the phone.

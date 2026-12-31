@@ -368,6 +368,10 @@ pub trait Running: Send + Sync {
 
     /// Removes the node from a fabric. A [`Event::FabricRemoved`] follows.
     ///
+    /// Whether a node that lost its last fabric opens a commissioning window by itself is the
+    /// engine's choice; a product that needs one looks at
+    /// [`commissioning_state`](Running::commissioning_state) afterwards.
+    ///
     /// # Errors
     ///
     /// [`Error::UnknownFabric`] when no fabric has this index, [`Error::NotRunning`] after

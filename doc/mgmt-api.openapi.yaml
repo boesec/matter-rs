@@ -3580,8 +3580,8 @@ components:
           description: |
             How long the window stays open. Null when no window is open, and when the service
             does not know: it knows the time of the windows it opened itself (command line,
-            signal, MQTT, this API), not of the one a node without a fabric opens at its start
-            and not of one a controller opened.
+            signal, MQTT, this API), not of the one a node opens by itself when it starts
+            without a fabric or lost its last one, and not of one a controller opened.
         fabric_count:
           type: [integer, "null"]
           minimum: 0

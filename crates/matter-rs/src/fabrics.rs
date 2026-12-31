@@ -221,9 +221,11 @@ impl Route {
     }
 }
 
-/// Opens the commissioning window of a node that was taken out of its last fabric. The engine
-/// does that by itself only while the fabric of a controller is on the node; without a window
-/// nobody could pair with the bridge until its next start.
+/// Sees to it that a node that was taken out of its last fabric has its commissioning window
+/// open; without one nobody could pair with the bridge until its next start. The engine on
+/// rs-matter has opened it by then, whoever removed the fabric, and nothing is left to do
+/// here. The engine facade leaves that to the engine, though, and the test engine does not
+/// do it, so a removal through this service does not rely on it.
 async fn keep_commissionable(bridge: &Bridge) {
     let opened = match bridge.commissioning_state().await {
         Ok(state) if state.commissioned || state.window.is_some() => return,

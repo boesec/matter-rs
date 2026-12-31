@@ -117,8 +117,9 @@ window beside the button for the code:
   closed elsewhere (command line, MQTT, an ecosystem) or that a finished commissioning closed
   shows as it is. The time left is shown for the windows the service opened; for any other it is
   "unknown".
-- **A bridge in no ecosystem** opens its window by itself when it starts; the page says so. When
-  that time is up the window is closed like any other and can be opened here.
+- **A bridge in no ecosystem** opens its window by itself when it starts, and when its last
+  ecosystem removed it, in the app of the ecosystem or here. When the time of that window is up
+  it is closed like any other and can be opened here.
 - **A window with another code.** An ecosystem that shares the bridge opens a window with a code
   of its own. The page then says that the bridge's code is not accepted; opening the window here
   replaces the other one.

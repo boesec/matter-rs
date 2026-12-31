@@ -182,7 +182,7 @@ curl -s -H "$auth" -X DELETE $api/pairing/window                     # {"closed"
 |---|---|
 | `window_open` | Whether a window is open; `null` while the node is not running |
 | `window_kind` | `basic`: the node's own code is accepted. `enhanced`: a controller opened the window with a code of its own, and the node's code is not accepted. `null` without a window |
-| `window_seconds_left` | How long the window stays open. Known for the windows the service opened (API, command line, signal, MQTT); `null` without a window, for the window a node without a fabric opens by itself when it starts, and for one a controller opened |
+| `window_seconds_left` | How long the window stays open. Known for the windows the service opened (API, command line, signal, MQTT); `null` without a window, for the window a node opens by itself when it starts without a fabric or lost its last one, and for one a controller opened |
 
 `$api` and `$auth` are those of the next section.
 
@@ -219,7 +219,7 @@ curl -s -H "$auth" -X DELETE "$api/pairing/fabrics/1?vendor_id=24582&fabric_id=0
 - **The ecosystem is not told.** It may go on showing the devices as unreachable until the bridge
   is removed in its app as well. The other ecosystems keep their connections.
 - **After the last ecosystem** the node is not commissioned any more and opens its commissioning
-  window by itself.
+  window by itself. It does the same when the app of the last ecosystem removes it.
 - **The fabric of the service's own controller** is refused with `409 own_fabric`: without it the
   controller would lose its devices. The service recognises it by the fabric id it keeps in its
   state directory. While that id cannot be read, nothing is removed at all

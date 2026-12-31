@@ -8,7 +8,7 @@ features or versions.
 
 - The bridge uses the test vendor id `0xFFF1` and a test device attestation certificate. It is not
   certified.
-- A commissioned bridge opens no commissioning window by itself. To add another ecosystem, open one
+- A bridge that is in an ecosystem opens no commissioning window by itself. To add another ecosystem, open one
   with `matter-rs commissioning open` (see the README section on adding another controller and
   `matter-rs commissioning --help`), or use the ecosystem's own sharing feature.
 - On a terminal `matter-rs pairing-info` draws the QR code; scan it. For a machine that is
@@ -49,8 +49,9 @@ features or versions.
   bridge in the app, which then knows about it.
 - The ecosystem is not told when the bridge leaves by itself. It may go on showing the devices as
   unreachable until the bridge is removed there as well.
-- After the last ecosystem is removed the bridge is not commissioned any more and opens its
-  commissioning window by itself.
+- After the last ecosystem is removed, here or in its app, the bridge is not commissioned any
+  more and opens its commissioning window by itself, for 15 minutes. It can be paired again
+  without a restart.
 - In controller mode the controller's own fabric is listed as well, marked as ours. It cannot be
   removed.
 
