@@ -1540,7 +1540,7 @@ matter/status/nodes/hall_lamp/update  {"val":{
   "availability":"available",
   "found":{"version":6650,"version_string":"1.8.5","source":"ledger","size":761856,
            "release_notes":"https://example.org/notes"},
-  "newer":null,"error":null,"in_progress":null,"last":null},"ts":1798365600000,"lc":1798365600000}
+  "newer":null,"error":null,"failure":null,"in_progress":null,"last":null},"ts":1798365600000,"lc":1798365600000}
 ```
 
 | Member | Meaning |
@@ -1550,6 +1550,7 @@ matter/status/nodes/hall_lamp/update  {"val":{
 | `found` | The version that can be installed: `version`, `version_string`, `source` (`ledger` or `folder`), `size` in bytes, `release_notes` (an `http` or `https` address, else `null`); or `null` |
 | `newer` | `version` and `reason` of a newer version that cannot be installed, or `null` |
 | `error` | What went wrong when a ledger was asked last, or `null` |
+| `failure` | Why the last update did not succeed, as one line of at most 255 characters to show to people; or `null`. It is there while `last.end` is not `updated`, and gone while another update runs, when `availability` is `up-to-date`, when the device runs that version or a newer one, and when a newer version than the one that failed is found. Addresses, paths and control characters are taken out of it (`[removed]`); `last.message` is the unchanged text |
 | `in_progress` | The update that is running: `version`, `source`, `step`, `percent` of the step (`null` when it cannot be told), `started`; or `null` |
 | `last` | How the last update of the device ended: `version`, `source`, `from_version`, `started`, `ended`, `end` (`updated`, or a name for why not) and `message`; or `null` |
 
@@ -1597,11 +1598,12 @@ installed and the found version, the progress and the address of the release not
   can be told apart.
 - "Update all" in Home Assistant starts one update; the others are refused while it runs and
   have to be started afterwards.
-- **A failed update is not shown as one.** The entity goes from "installing" back to "update
-  available": [Home Assistant's update entity](https://developers.home-assistant.io/docs/core/entity/update/)
-  has no state for it, and pressing "Install" counts as done once the message is sent. Why it
-  failed is in `last` of the topic, in the log of the service, in `matter-rs nodes update status`
-  and in the web UI. The update can be started again from the entity.
+- **A failed update is told in the summary of the entity.** [Home Assistant's update
+  entity](https://developers.home-assistant.io/docs/core/entity/update/) has no state for it:
+  it goes from "installing" back to "update available", and `release_summary` holds `failure`
+  of the topic, such as `The update to version 6650 did not succeed: the transfer broke off
+  after 4096 of 761856 bytes`. Otherwise the summary is empty. The update can be started
+  again from the entity.
 - While an update runs Home Assistant refuses a second press itself. When the service is
   restarted meanwhile, the entity is unavailable until it is back and then offers the update
   again (`last` says `interrupted`).

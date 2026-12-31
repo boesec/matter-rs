@@ -684,7 +684,7 @@ fn the_firmware_of_a_node_is_one_item_that_tells_the_states_apart() {
         shown(FirmwareUpdate::default()),
         json!({
             "installed": null, "availability": "unknown", "found": null, "newer": null,
-            "error": null, "in_progress": null, "last": null,
+            "error": null, "failure": null, "in_progress": null, "last": null,
         })
     );
     // "No information" is said as such.
@@ -720,6 +720,7 @@ fn the_firmware_of_a_node_is_one_item_that_tells_the_states_apart() {
             },
             "newer": null,
             "error": "ledger mainnet: does not answer",
+            "failure": null,
             "in_progress": {
                 "version": 2, "source": "ledger", "step": "transferring", "percent": 41,
                 "started": 1_800_000_000_000_u64,

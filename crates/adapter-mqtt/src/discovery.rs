@@ -49,6 +49,8 @@
 //! - **"No information" is not "up to date".** Home Assistant says "up to date" when it knows
 //!   two equal versions, and has no way to be told that the newest one is not known any
 //!   more. So the entity is unavailable while nobody knows whether there is something newer.
+//! - **A failed update is told in `release_summary`**, since the entity has no state for it:
+//!   the `failure` of the item, or an empty text.
 //! - It does not depend on the node's `reachable`: a device is gone for a while when it
 //!   applies its update, and what is known of the update is the service's knowledge.
 //!
@@ -484,8 +486,11 @@ impl Builder<'_> {
              (u.installed if u.availability == 'up-to-date' else none) %}",
             "{% if r and (not n or n.version != r.version) %}\
              {% set n = {'version': r.version} %}{% endif %}",
+            // Home Assistant keeps the summary it has when the member is missing, and refuses a
+            // null: an empty text is what clears it.
             "{% set s = {'in_progress': r is not none, \
-             'update_percentage': r.percent if r else none} %}",
+             'update_percentage': r.percent if r else none, \
+             'release_summary': u.failure if u.failure is defined and u.failure else ''} %}",
             "{% if u.installed %}\
              {% set s = dict(s, installed_version=name(u.installed)) %}{% endif %}",
             "{% if n %}{% set s = dict(s, latest_version=name(n)) %}{% endif %}",

@@ -228,6 +228,7 @@ fn every_state_of_an_update_is_rendered_from_members_that_are_there() {
             update.availability = availability.clone();
             let mut state = json!({
                 "installed_version": "1.0 (1)", "in_progress": false, "update_percentage": null,
+                "release_summary": "",
             });
             if let Some(latest) = latest {
                 state["latest_version"] = json!(latest);
@@ -238,8 +239,8 @@ fn every_state_of_an_update_is_rendered_from_members_that_are_there() {
                 "{availability:?}"
             );
 
-            // How the last update ended changes nothing: the entity has no place for it.
-            update.last = Some(ended(2, "image-refused"));
+            // An update that succeeded leaves no text.
+            update.last = Some(ended(2, "updated"));
             assert_eq!(shown(&update, json_payloads), (*available, state));
 
             // While version 3 is installed the entity is there and names that version, with
@@ -253,6 +254,7 @@ fn every_state_of_an_update_is_rendered_from_members_that_are_there() {
                         json!({
                             "installed_version": "1.0 (1)", "latest_version": "3",
                             "in_progress": true, "update_percentage": percent,
+                            "release_summary": "",
                         })
                     ),
                     "{availability:?}"
@@ -271,7 +273,9 @@ fn every_state_of_an_update_is_rendered_from_members_that_are_there() {
 #[test]
 fn a_device_that_does_not_say_what_it_runs_has_no_installed_version() {
     let mut update = FirmwareUpdate::default();
-    let nothing = json!({ "in_progress": false, "update_percentage": null });
+    let nothing = json!({
+        "in_progress": false, "update_percentage": null, "release_summary": "",
+    });
     assert_eq!(shown(&update, true), (false, nothing));
     // Its version without the text the vendor gave it.
     update.installed = Some(FirmwareVersion {
@@ -283,4 +287,115 @@ fn a_device_that_does_not_say_what_it_runs_has_no_installed_version() {
     assert!(available);
     assert_eq!(state["installed_version"], "6600");
     assert_eq!(state["latest_version"], "6600");
+}
+
+/// A node that runs version 1 and for which the update to `failed` just ended with `message`,
+/// with `availability` as what there is for it now.
+fn after_failure(failed: u32, message: &str, availability: UpdateAvailability) -> FirmwareUpdate {
+    let mut update = firmware(1);
+    update.availability = availability;
+    let mut last = ended(failed, "transfer-broken");
+    last.message = message.into();
+    update.last = Some(last);
+    update
+}
+
+/// The release summary Home Assistant is given for this firmware.
+fn summary(update: &FirmwareUpdate, json_payloads: bool) -> String {
+    shown(update, json_payloads).1["release_summary"]
+        .as_str()
+        .expect("always a text, so that an older one is cleared")
+        .to_owned()
+}
+
+#[test]
+fn a_failed_update_is_told_in_the_release_summary() {
+    let available = |number| UpdateAvailability::Available(found(number));
+    let told = "The update to version 3 did not succeed: the transfer broke off";
+    for json_payloads in [true, false] {
+        for availability in [
+            available(3),
+            // Another one that is not newer than what failed.
+            available(2),
+            UpdateAvailability::NewerWithoutFile {
+                version: 3,
+                reason: "no file".into(),
+            },
+            UpdateAvailability::Unknown,
+            UpdateAvailability::NoInformation,
+        ] {
+            let update = after_failure(3, "the transfer broke off", availability);
+            assert_eq!(summary(&update, json_payloads), told);
+        }
+        // The device did not say what it runs: the failure still stands.
+        let mut update = after_failure(3, "the transfer broke off", available(3));
+        update.installed = None;
+        assert_eq!(summary(&update, json_payloads), told);
+    }
+}
+
+#[test]
+fn the_text_of_a_failure_goes_when_it_no_longer_says_anything() {
+    let available = |number| UpdateAvailability::Available(found(number));
+    let failed = after_failure(3, "the transfer broke off", available(3));
+    assert_ne!(summary(&failed, true), "");
+
+    // A new attempt.
+    let mut update = failed.clone();
+    update.running = Some(running(3, "transferring", None));
+    assert_eq!(summary(&update, true), "");
+    // It succeeded.
+    let mut update = failed.clone();
+    update.last = Some(ended(3, "updated"));
+    assert_eq!(summary(&update, true), "");
+    // The device has that version, or a newer one, by whatever way.
+    for installed in [3, 4] {
+        let mut update = failed.clone();
+        update.installed = firmware(installed).installed;
+        assert_eq!(summary(&update, true), "");
+    }
+    let mut update = failed.clone();
+    update.availability = UpdateAvailability::UpToDate;
+    assert_eq!(summary(&update, true), "");
+    // A newer version is offered instead, with or without a file.
+    for availability in [
+        available(4),
+        UpdateAvailability::NewerWithoutFile {
+            version: 4,
+            reason: "no file".into(),
+        },
+    ] {
+        let mut update = failed.clone();
+        update.availability = availability;
+        assert_eq!(summary(&update, true), "");
+    }
+}
+
+#[test]
+fn a_long_reason_is_cut_at_a_character_boundary() {
+    let availability = UpdateAvailability::Available(found(3));
+    // Characters of two and four bytes.
+    let update = after_failure(3, &"ä😀".repeat(400), availability.clone());
+    let text = summary(&update, true);
+    assert_eq!(text.chars().count(), 255);
+    assert!(text.ends_with('…'), "{text}");
+
+    let prefix = "The update to version 3 did not succeed: ".chars().count();
+    let exact = "x".repeat(255 - prefix);
+    let update = after_failure(3, &exact, availability);
+    assert!(summary(&update, true).ends_with("xx"));
+}
+
+#[test]
+fn a_reason_names_no_address_or_path_and_is_one_line() {
+    let reason = "error for url (https://user:pw@files.example.org/a.ota): tcp 192.0.2.7:443, \
+                  [2001:db8::1]:5540 fe80::1%eth0 2001:db8::2: host.example.org:8443 \
+                  /var/lib/x/y.ota C:\\fw\\y.ota\n\tdone\u{1b}[31m \u{202e}now at 3 bytes: 12:30";
+    let update = after_failure(3, reason, UpdateAvailability::Available(found(3)));
+    assert_eq!(
+        summary(&update, true),
+        "The update to version 3 did not succeed: error for url [removed]: tcp [removed] \
+         [removed] [removed] [removed]: [removed] [removed] [removed] done [31m now at 3 bytes: \
+         12:30"
+    );
 }
