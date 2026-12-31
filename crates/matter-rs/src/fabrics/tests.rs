@@ -312,11 +312,11 @@ mod real {
         ecosystem.commission(info.qr_text);
     }
 
-    fn confirmed(entry: &Entry) -> Option<Confirmation> {
-        Some(Confirmation {
+    fn ids_of(entry: &Entry) -> Confirmation {
+        Confirmation {
             vendor_id: entry.vendor_id,
             fabric_id: entry.fabric_id,
-        })
+        }
     }
 
     #[test]
@@ -373,7 +373,7 @@ mod real {
 
         // The other one's ids: refused, and both are still there.
         let refusal = block_on_within(
-            fabrics.remove(&bridge, index, confirmed(&both[1]), Route::Cli),
+            fabrics.remove(&bridge, index, Some(ids_of(&both[1])), Route::Cli),
             STEP,
         )
         .unwrap_err();
@@ -381,7 +381,7 @@ mod real {
         assert_eq!(list(), both);
 
         let removed = block_on_within(
-            fabrics.remove(&bridge, index, confirmed(&both[0]), Route::Cli),
+            fabrics.remove(&bridge, index, Some(ids_of(&both[0])), Route::Cli),
             STEP,
         )
         .expect("the bridge leaves the fabric");
@@ -405,7 +405,7 @@ mod real {
         // The last one: the node is in no fabric and takes a new one without being asked.
         let index = both[1].fabric_index.expect("an index");
         block_on_within(
-            fabrics.remove(&bridge, index, confirmed(&both[1]), Route::Cli),
+            fabrics.remove(&bridge, index, Some(ids_of(&both[1])), Route::Cli),
             STEP,
         )
         .expect("the bridge leaves the last fabric");
