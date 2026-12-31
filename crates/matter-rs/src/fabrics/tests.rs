@@ -233,11 +233,12 @@ fn only_vendors_known_for_certain_have_a_name() {
     let named: Vec<u16> = (0..=u16::MAX)
         .filter(|id| vendor_name(*id).is_some())
         .collect();
-    assert_eq!(named, [0x1217, 0x1349, 0x1384, 0x6006]);
+    assert_eq!(named, [0x1217, 0x1349, 0x134B, 0x1384, 0x6006]);
     assert_eq!(vendor_name(0x1217), Some("Amazon"));
     assert_eq!(vendor_name(0x6006), Some("Google"));
     assert_eq!(vendor_name(0x1349), Some("Apple Home"));
-    assert_eq!(vendor_name(0x1384), Some("Apple (keychain)"));
+    assert_eq!(vendor_name(0x134B), Some("Home Assistant"));
+    assert_eq!(vendor_name(0x1384), Some("Apple Keychain"));
 }
 
 #[test]

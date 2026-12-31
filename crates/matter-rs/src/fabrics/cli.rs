@@ -315,6 +315,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{Action, Confirmation, Failure, RefusalKind, Request, carry_out, removal, render};
+    use crate::fabrics::Entry;
+    use crate::fabrics::files::entry_json;
 
     fn entry(index: Value, vendor: u16, name: Value, fabric: u64, ours: Value) -> Value {
         json!({
@@ -376,6 +378,28 @@ mod tests {
         );
         let unknown = json!({ "fabrics": [entry(json!(1), 1, json!(null), 1, json!(null))] });
         assert!(render(&unknown).contains("unknown"));
+    }
+
+    /// The names of the service's own list, through the value the API has and into the table:
+    /// none of them brings brackets of its own.
+    #[test]
+    fn a_name_stands_once_in_brackets_beside_the_vendor_id() {
+        let entries: Vec<Value> = [(1, 0x134B), (2, 0x1384)]
+            .map(|(index, vendor_id)| {
+                entry_json(&Entry {
+                    fabric_index: Some(index),
+                    vendor_id,
+                    fabric_id: 1,
+                    label: String::new(),
+                    ours: Some(false),
+                })
+            })
+            .into();
+        assert_eq!(entries[0]["vendor_name"], "Home Assistant");
+        assert_eq!(entries[1]["vendor_name"], "Apple Keychain");
+        let table = render(&json!({ "fabrics": entries }));
+        assert!(table.contains(" 4939 (Home Assistant) "), "{table}");
+        assert!(table.contains(" 4996 (Apple Keychain) "), "{table}");
     }
 
     #[test]

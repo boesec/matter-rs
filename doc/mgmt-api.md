@@ -205,12 +205,12 @@ curl -s -H "$auth" -X DELETE "$api/pairing/fabrics/1?vendor_id=24582&fabric_id=0
 |---|---|
 | `fabric_index` | The index on the node. `null` for the fabric of the service's own controller |
 | `vendor_id` | The vendor id of the ecosystem |
-| `vendor_name` | Its name, for the vendor ids that are known for certain: `Amazon` (4631), `Google` (24582), `Apple Home` (4937), `Apple (keychain)` (4996). `null` for any other |
+| `vendor_name` | Its name, for the vendor ids that are known for certain: `Amazon` (4631), `Google` (24582), `Apple Home` (4937), `Home Assistant` (4939), `Apple Keychain` (4996). `null` for any other |
 | `fabric_id` | The fabric id, 16 hexadecimal digits |
 | `label` | The label the ecosystem gave the fabric: any text, often empty |
 | `ours` | Whether it is the fabric of the service's own controller, which is listed last while the controller runs. `null` when the service cannot tell |
 
-- **Apple makes two entries for one home:** Apple Home and the keychain. To leave Apple, remove
+- **Apple makes two entries for one home:** Apple Home and Apple Keychain. To leave Apple, remove
   both.
 - **The removal is confirmed.** The query repeats the vendor id and the fabric id of the entry.
   Without them the answer is `400 confirmation_missing`; when the index stands for another fabric

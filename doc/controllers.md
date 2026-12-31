@@ -42,8 +42,8 @@ features or versions.
 - `matter-rs fabrics list` on the machine of the bridge, the pairing page of the web UI and
   `GET /pairing/fabrics` of the management API list them, in bridge and in controller mode. The
   vendor id is always shown, and a name where it is known for certain: Amazon (4631), Google
-  (24582), Apple Home (4937) and Apple (keychain) (4996).
-- Apple Home has two entries, one of each of its names. To leave Apple, remove both.
+  (24582), Apple Home (4937), Home Assistant (4939) and Apple Keychain (4996).
+- Apple has two entries for one home, Apple Home and Apple Keychain. To leave Apple, remove both.
 - `matter-rs fabrics remove <index>` takes the bridge out of one, after a question. It is meant for
   an ecosystem that is gone or whose app cannot remove the bridge any more; otherwise remove the
   bridge in the app, which then knows about it.

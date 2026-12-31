@@ -225,7 +225,7 @@ impl Paired {
 
 /// What is said above the list.
 pub const ABOUT: &str = "The bridge has one place for each of these. Apple has two entries for \
-    one home, Apple Home and the keychain; to leave Apple, remove both.";
+    one home, Apple Home and Apple Keychain; to leave Apple, remove both.";
 
 /// What is said in place of the list without a token.
 pub const LIST_NEEDS_TOKEN: &str = "The list needs the management token (`management.token` in \
@@ -287,7 +287,7 @@ pub fn refusal(failure: &Failure) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::{Ecosystem, Ecosystems, LAST, NOT_TOLD, Paired, refusal};
+    use super::{Ecosystem, Ecosystems, LAST, NOT_TOLD, Paired, Read, refusal};
     use crate::api::{Failure, Response, parse};
     use crate::text::Tone;
 
@@ -335,6 +335,17 @@ mod tests {
         // The label is somebody else's text: nothing in it reorders the page.
         assert!(!entries[1].label().contains('\u{202e}'));
         assert_eq!(Ecosystem::default().vendor(), "unknown");
+    }
+
+    #[test]
+    fn a_name_of_more_than_one_word_is_shown_as_it_is() {
+        for (id, name, shown) in [
+            (4939, "Home Assistant", "Home Assistant, 0x134B (4939)"),
+            (4996, "Apple Keychain", "Apple Keychain, 0x1384 (4996)"),
+        ] {
+            let entry = Ecosystem::read(&json!({"vendor_id": id, "vendor_name": name})).unwrap();
+            assert_eq!(entry.vendor(), shown);
+        }
     }
 
     #[test]

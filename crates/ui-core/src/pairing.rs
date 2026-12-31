@@ -219,8 +219,9 @@ impl Board {
                 Tone::Warning,
             ),
             (WindowState::Open, Some(false)) => (
-                "The code is accepted now. The bridge is in no ecosystem yet and opens its \
-                 commissioning window by itself when it starts.",
+                "The code is accepted now. The bridge is in no ecosystem and opens its \
+                 commissioning window by itself, when it starts and when the last ecosystem is \
+                 removed.",
                 Tone::Good,
             ),
             (WindowState::Open, _) => (
@@ -364,7 +365,14 @@ mod tests {
         );
         assert_eq!(board.state(), WindowState::Open);
         let (text, tone) = board.meaning().unwrap();
-        assert!(text.contains("by itself"), "{text}");
+        // True of a node nobody added yet and of one whose last ecosystem just left it.
+        assert!(
+            text.ends_with(
+                "The bridge is in no ecosystem and opens its commissioning window by itself, \
+                 when it starts and when the last ecosystem is removed."
+            ),
+            "{text}"
+        );
         assert_eq!(tone, Tone::Good);
         // How long it stays open is not known, and nothing is made up.
         assert_eq!(board.seconds_left(), None);

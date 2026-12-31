@@ -3615,7 +3615,7 @@ components:
           type: [string, "null"]
           description: |
             The name for the vendor id where the service knows it for certain (Amazon, Google,
-            Apple Home, Apple (keychain)); null for any other.
+            Apple Home, Home Assistant, Apple Keychain); null for any other.
         fabric_id:
           type: string
           description: The fabric id, 16 hexadecimal digits.

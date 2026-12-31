@@ -71,7 +71,8 @@ pub(crate) const fn vendor_name(vendor_id: u16) -> Option<&'static str> {
         0x1217 => Some("Amazon"),
         0x6006 => Some("Google"),
         0x1349 => Some("Apple Home"),
-        0x1384 => Some("Apple (keychain)"),
+        0x134B => Some("Home Assistant"),
+        0x1384 => Some("Apple Keychain"),
         _ => None,
     }
 }

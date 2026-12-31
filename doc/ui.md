@@ -131,7 +131,7 @@ window beside the button for the code:
 ### The ecosystems
 
 With the management token the pairing page lists the ecosystems the bridge is paired with: the
-name where the vendor is known for certain (Amazon, Google, Apple), the vendor id, the fabric id
+name where the vendor is known for certain (Amazon, Google, Apple, Home Assistant), the vendor id, the fabric id
 and the label the ecosystem gave. In controller mode the controller's own fabric is listed too,
 marked as this service's own, without a button.
 
@@ -139,7 +139,7 @@ marked as this service's own, without a button.
   not told: it may go on showing the devices as unreachable until the bridge is removed there as
   well. When it is the last one the question says so: the bridge is then paired with none and opens
   its commissioning window by itself.
-- **Apple has two entries** for one home, Apple Home and the keychain. To leave Apple, remove both.
+- **Apple has two entries** for one home, Apple Home and Apple Keychain. To leave Apple, remove both.
 - **Never the wrong one.** The page sends the ids it showed in the question. When the entry is
   another one by then, nothing is removed and the page says so.
 - `matter-rs fabrics` does the same on the command line.
