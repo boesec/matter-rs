@@ -676,6 +676,36 @@ mod between_two_nodes {
         stop(&*node);
     }
 
+    /// The last ecosystem takes the node off its fabric: the window opens, and a node whose
+    /// host has no network is on the air again with the code of its own.
+    #[test]
+    fn a_node_its_last_ecosystem_removed_advertises_again() {
+        const NODE: NodeId = NodeId::new(0x65);
+        let fixture = Fixture::new();
+        let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+        let beacon = FakeBeacon::new();
+        let light = light_on_air(&fixture, &beacon);
+        let running = light.running();
+        block_on_within(
+            controller.commission_with(
+                PairingTarget::Code(code(&light)),
+                NODE,
+                accepting(),
+                over_bluetooth(),
+            ),
+            COMMISSION_TIMEOUT,
+        )
+        .expect("the node is commissioned");
+        wait_for_state(&*running, BluetoothAdvertising::Idle);
+
+        block_on_within(controller.decommission(NODE), COMMISSION_TIMEOUT)
+            .expect("the ecosystem leaves");
+        wait_for_state(&*running, BluetoothAdvertising::Advertising);
+        let advertised = beacon.advertised().expect("the node is on the air");
+        assert_eq!(advertised.discriminator, light.identity().discriminator);
+        stop(&*node);
+    }
+
     /// The node is commissioned over the network as ever while it advertises, and while its
     /// radio is gone.
     #[test]

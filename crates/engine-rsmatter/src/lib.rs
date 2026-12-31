@@ -889,10 +889,8 @@
 //!   contain: without them no further device can join the fabric.
 //! - **Hidden from the bridge.** Everything the facade says about the node as a bridge leaves
 //!   the controller's fabric out: the fabric list and count, `commissioned`, the fabric
-//!   events, and `remove_fabric` does not know its index. rs-matter opens a commissioning
-//!   window by itself only while its fabric table is empty, which it never is with the
-//!   controller in it, so the node opens the basic window itself at a start without another
-//!   fabric and when the last other fabric is removed. On the wire the fabric is an ordinary
+//!   events, and `remove_fabric` does not know its index. A node without another fabric is
+//!   one that nobody has paired: it opens the basic window at its start. On the wire the fabric is an ordinary
 //!   one: an administrator that reads the Operational Credentials cluster without the fabric
 //!   filter sees it, and it takes one of the node's fabric slots
 //!   (`Capabilities::max_fabrics` is one less with the feature).
@@ -1658,6 +1656,8 @@ mod tasks;
 mod tlv;
 #[cfg(all(test, feature = "controller"))]
 mod unchanged_on_rsmatter;
+#[cfg(all(test, feature = "controller"))]
+mod window_on_rsmatter;
 
 pub use attestation::check_attestation;
 #[cfg(feature = "controller")]

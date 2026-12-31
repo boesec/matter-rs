@@ -854,7 +854,7 @@ impl Fixture {
     }
 
     /// As [`Fixture::with`], for a node called `name`.
-    fn named(engine: RsMatterEngine, name: &str) -> Self {
+    pub(crate) fn named(engine: RsMatterEngine, name: &str) -> Self {
         #[cfg(feature = "ble-transport")]
         let air = crate::ble_fake::Air::new();
         #[cfg(feature = "ble-transport")]

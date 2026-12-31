@@ -194,7 +194,7 @@ mod tests {
     use matter_rs_engine::testing::FakeHost;
     use matter_rs_engine::{
         BluetoothAdvertising, ClusterId, Error, HostWifiSetup, HostWifiState, MemoryStorage,
-        Running, WifiFault,
+        Running, WifiFault, Window,
     };
 
     use super::{Commissioner, engine_on};
@@ -278,6 +278,41 @@ mod tests {
             ],
             "the clusters of the root endpoint of a node on Wi-Fi"
         );
+        stop(&*node);
+    }
+
+    /// The ecosystem that gave the host its Wi-Fi takes the node off its fabric: the host
+    /// keeps the network, and the node opens its window. It is found on that network, so it
+    /// is not advertised over Bluetooth.
+    #[test]
+    fn a_node_its_last_ecosystem_removed_keeps_the_wifi_and_opens_its_window() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let beacon = FakeBeacon::new();
+        let engine = engine_on(&host, &beacon);
+        let node = start(&engine, Arc::new(MemoryStorage::new()));
+        wait_for_state(&*node, BluetoothAdvertising::Advertising);
+        let commissioner = Commissioner::hearing(&beacon);
+        let id = commissioner
+            .commission_as(code(&*node), HOME, PASSWORD)
+            .expect("the node is commissioned");
+        let window = || {
+            block_on_within(node.commissioning_state(), COMMISSION_TIMEOUT)
+                .expect("the node says it")
+                .window
+        };
+        let permanent = [(HOME.to_vec(), true)];
+        wait_until("the Wi-Fi is permanent", || host.own() == permanent);
+        wait_until("the window is closed", || window().is_none());
+
+        commissioner.with_controller(|controller| {
+            block_on_within(controller.decommission(id), COMMISSION_TIMEOUT)
+                .expect("the ecosystem leaves");
+        });
+        wait_until("the window is open", || window() == Some(Window::Basic));
+        assert_eq!(host.own(), permanent);
+        assert_eq!(host.joined().as_deref(), Some(HOME));
+        wait_for_state(&*node, BluetoothAdvertising::NotNeeded);
         stop(&*node);
     }
 

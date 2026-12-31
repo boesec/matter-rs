@@ -8,7 +8,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::{Future, poll_fn};
 use std::num::NonZeroU8;
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +42,7 @@ use rs_matter::onboard::noc::NocGenerator;
 use rs_matter::persist::PERSISTENT_SUBSCRIPTIONS_START;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::case::CaseInitiator;
+use rs_matter::sc::pase::CommWindowState;
 use rs_matter::tlv::{FromTLV as _, OctetStr, TLVElement};
 use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::exchange::Exchange;
@@ -54,7 +57,7 @@ use crate::clock::simulated::{DAY, SimulatedClock, after_build};
 use crate::contract_on_rsmatter::{capture, install_fabric};
 use crate::handler::{DynamicHandler, TableMetadata};
 use crate::matter::new_matter;
-use crate::node::block_on;
+use crate::node::{KeepCommissionable, block_on};
 use crate::store::{FacadeKvStore, KEY_PREFIX, KeyIndex};
 use crate::table::Table;
 
@@ -301,6 +304,17 @@ impl Link<'_> {
     }
 }
 
+/// Runs `future` and calls `look` after every poll of it.
+async fn after_every_poll<F: Future>(look: impl Fn(), future: F) -> F::Output {
+    let mut future = pin!(future);
+    poll_fn(|cx| {
+        let poll = future.as_mut().poll(cx);
+        look();
+        poll
+    })
+    .await
+}
+
 /// Starts the node on `storage`, as after a restart, and plays `scenario` against it.
 fn with_node<R>(
     storage: &Arc<dyn Storage>,
@@ -346,24 +360,29 @@ fn with_node<R>(
     let to_node = Rc::new(Wire::default());
     let to_ecosystems = Rc::new(Wire::default());
 
-    let finished = block_on(select(
-        with_timeout(LIMIT, scenario(&link)),
-        select3(
-            node.run(
-                &crypto,
-                Tx(Rc::clone(&to_ecosystems)),
-                Rx(Rc::clone(&to_node)),
-                NoNetwork,
-            ),
-            ecosystems.run(
-                &crypto,
-                Tx(Rc::clone(&to_node)),
-                Rx(Rc::clone(&to_ecosystems)),
-                NoNetwork,
-            ),
-            select(responder.run::<4, 4>(), im.run()).coalesce(),
-        )
-        .coalesce(),
+    // The node opens its window as a running one does, which looks after every poll.
+    let keep = KeepCommissionable::new(&node, None);
+    let finished = block_on(after_every_poll(
+        || keep.check(&im, &node, None),
+        select(
+            with_timeout(LIMIT, scenario(&link)),
+            select3(
+                node.run(
+                    &crypto,
+                    Tx(Rc::clone(&to_ecosystems)),
+                    Rx(Rc::clone(&to_node)),
+                    NoNetwork,
+                ),
+                ecosystems.run(
+                    &crypto,
+                    Tx(Rc::clone(&to_node)),
+                    Rx(Rc::clone(&to_ecosystems)),
+                    NoNetwork,
+                ),
+                select(responder.run::<4, 4>(), im.run()).coalesce(),
+            )
+            .coalesce(),
+        ),
     ));
     match finished {
         Either::First(played) => played
@@ -458,6 +477,76 @@ fn a_full_table_refuses_the_operational_certificate() {
         Ok(())
     });
     assert_eq!(stored_fabrics(&storage), (1..=FABRICS).collect::<Vec<u8>>());
+}
+
+/// Whether the commissioning window of `node` is open.
+fn window_is_open(node: &Matter<'_>) -> bool {
+    matches!(node.comm_window_state(), CommWindowState::Open { .. })
+}
+
+/// Waits until the node is in no fabric.
+async fn without_fabrics(node: &Matter<'_>) {
+    while node.has_fabrics() {
+        Timer::after_millis(10).await;
+    }
+}
+
+/// A first commissioning that comes to nothing after `AddNOC`, because its fail-safe runs out
+/// or the commissioner gives it up, takes the fabric back and leaves the window as it was: open
+/// for the next attempt, or closed when it was closed meanwhile.
+#[test]
+fn an_unfinished_commissioning_does_not_touch_the_window() {
+    for open in [true, false] {
+        for given_up in [true, false] {
+            with_node(&with_fabrics(0), async |link| {
+                let crypto = test_only_crypto();
+                link.node.open_basic_comm_window(900, &crypto, &())?;
+                let session = link.passcode_session();
+                let answer = link.add_fabric(session, 1).await?;
+                assert_eq!(answer.noc, NodeOperationalCertStatusEnum::OK);
+                assert!(link.node.has_fabrics());
+                if !open {
+                    assert!(link.node.close_comm_window(&())?);
+                }
+                link.arm(session, if given_up { 0 } else { 1 }).await?;
+                without_fabrics(link.node).await;
+                // What the node does about it, it has done once it answers again.
+                link.arm(link.passcode_session(), 0).await?;
+                assert_eq!(window_is_open(link.node), open, "given up: {given_up}");
+                Ok(())
+            });
+        }
+    }
+}
+
+/// The last fabric that was completed goes while another one is being added, and then the
+/// fail-safe takes that one back: the node lost its last ecosystem and opens its window.
+#[test]
+fn an_unfinished_commissioning_after_the_last_ecosystem_opens_the_window() {
+    with_node(&with_fabrics(1), async |link| {
+        let session = link.passcode_session();
+        let answer = link.add_fabric(session, 2).await?;
+        assert_eq!(answer.noc, NodeOperationalCertStatusEnum::OK);
+        let handle = link
+            .exchange(link.operational_session(1, 1))?
+            .operational_credentials()
+            .remove_fabric(ROOT_ENDPOINT_ID, |request| request.fabric_index(1)?.end())
+            .await?;
+        assert_eq!(
+            handle.response()?.status_code()?,
+            NodeOperationalCertStatusEnum::OK
+        );
+        handle.complete().await?;
+        assert!(link.node.has_fabrics());
+        assert!(!window_is_open(link.node));
+
+        link.arm(session, 0).await?;
+        without_fabrics(link.node).await;
+        while !window_is_open(link.node) {
+            Timer::after_millis(10).await;
+        }
+        Ok(())
+    });
 }
 
 /// Puts the node and the ecosystems' side on a new fabric whose certificates are all valid for

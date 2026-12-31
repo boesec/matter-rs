@@ -848,8 +848,8 @@ fn run_node(
         snapshot
     });
     let mut service = pin!(service_loop(
-        shared, &im, matter, &crypto, &kv, &table, &index, &identity, &hold, &changes, &side, &air,
-        host, stop_reply
+        shared, &im, matter, &crypto, &kv, &table, &index, &identity, &hold, &changes, &keep,
+        &side, &air, host, stop_reply
     ));
     #[cfg(not(feature = "ble-advertise"))]
     let side_only = side.run(&kv);
@@ -1055,25 +1055,80 @@ fn own_fabrics(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> usize {
 }
 
 /// Opens the commissioning window when the node lost the last fabric somebody else
-/// commissioned it into.
+/// commissioned it into, so that it can be paired again without a restart.
 ///
-/// rs-matter does that itself for a node whose fabric table became empty. With the fabric of
-/// the node's own controller in it the table never is, and the node would stay without a
-/// window and without anyone to open one. The node is looked at whenever its state is
-/// observed for the product, so the product never sees it uncommissioned and closed.
-struct KeepCommissionable {
-    /// Whether the node had a fabric of somebody else when it was last looked at.
-    commissioned: Cell<bool>,
+/// Every way a fabric goes ends here: `RemoveFabric` of an administrator, a request of the
+/// product, a fabric whose stored copy cannot be read back. rs-matter's own switch for this
+/// (`CommPolicy::open_comm_window_on_last_fabric`) is off by default and stays off: it looks at
+/// the whole fabric table, which never is empty with the fabric of the node's own controller
+/// in it, and it does not tell a fabric that was left from one whose commissioning was given
+/// up. The node is looked at whenever its state is observed for the product, so the product
+/// never sees it uncommissioned and closed.
+///
+/// Two ends of a fabric open nothing. After a factory reset the window is the product's
+/// decision, see [`forget`](Self::forget). And on a node without a controller a commissioning
+/// that was never completed took nothing from it: its window is the one the commissioner came
+/// through, and when that has closed meanwhile it stays closed.
+pub(crate) struct KeepCommissionable {
+    /// What the node had of fabrics of others since it last had none.
+    had: Cell<OtherFabrics>,
+}
+
+/// The fabrics of a node besides its own controller's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct OtherFabrics {
+    /// There is one, which may be in the middle of its commissioning.
+    any: bool,
+    /// There is one whose commissioning is complete.
+    completed: bool,
+}
+
+impl OtherFabrics {
+    fn of(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> Self {
+        matter.with_state(|state| {
+            let mut others = Self::default();
+            for fabric in state.fabrics.iter() {
+                if Some(fabric.fab_idx()) != hidden {
+                    others.any = true;
+                    others.completed |= !state.failsafe.has_pending_noc_for(fabric.fab_idx());
+                }
+            }
+            others
+        })
+    }
 }
 
 impl KeepCommissionable {
-    fn new(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> Self {
+    pub(crate) fn new(matter: &Matter<'_>, hidden: Option<NonZeroU8>) -> Self {
         Self {
-            commissioned: Cell::new(own_fabrics(matter, hidden) > 0),
+            had: Cell::new(OtherFabrics::of(matter, hidden)),
         }
     }
 
-    fn check<C, B, T, K, R, const NS: usize, const NE: usize>(
+    /// The fabrics the node has go without a window in their place: the node is about to be
+    /// reset.
+    fn forget(&self) {
+        self.had.set(OtherFabrics::default());
+    }
+
+    /// Whether the node, which has the fabrics `now`, lost its last one since the last call,
+    /// and is to be commissionable again. `controller` says whether the fabric of a controller
+    /// is on the node.
+    fn lost_the_last(&self, now: OtherFabrics, controller: bool) -> bool {
+        let had = self.had.get();
+        if now.any {
+            // A completed fabric counts as one while its certificate is being replaced, too.
+            self.had.set(OtherFabrics {
+                any: true,
+                completed: had.completed || now.completed,
+            });
+            return false;
+        }
+        self.had.set(now);
+        had.completed || (controller && had.any)
+    }
+
+    pub(crate) fn check<C, B, T, K, R, const NS: usize, const NE: usize>(
         &self,
         im: &InteractionModel<'_, C, B, T, K, R, NS, NE>,
         matter: &Matter<'_>,
@@ -1085,10 +1140,7 @@ impl KeepCommissionable {
         K: KvBlobStoreAccess,
         R: ReportDataHandler,
     {
-        let commissioned = own_fabrics(matter, hidden) > 0;
-        if self.commissioned.replace(commissioned)
-            && !commissioned
-            && hidden.is_some()
+        if self.lost_the_last(OtherFabrics::of(matter, hidden), hidden.is_some())
             && matches!(matter.comm_window_state(), CommWindowState::Closed)
         {
             log::info!("last fabric removed; opening the commissioning window");
@@ -1174,6 +1226,7 @@ async fn service_loop<C, G, B, T, K, R, O, S, const NS: usize, const NE: usize>(
     identity: &NodeIdentity,
     hold: &Hold,
     changes: &ChangeWatch<'_, O>,
+    keep: &KeepCommissionable,
     side: &S,
     air: &OnAir,
     host: &HostSide,
@@ -1214,7 +1267,7 @@ where
             }
             other => {
                 handle_request(
-                    other, shared, im, matter, kv, table, index, identity, side, air, host,
+                    other, shared, im, matter, kv, table, index, identity, keep, side, air, host,
                 )
                 .await;
             }
@@ -1292,6 +1345,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
     table: &Rc<RefCell<Table>>,
     index: &KeyIndex,
     identity: &NodeIdentity,
+    keep: &KeepCommissionable,
     side: &S,
     air: &OnAir,
     host: &HostSide,
@@ -1420,6 +1474,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
         Request::HostWifi(reply) => reply.complete(Ok(host.wifi_state())),
         Request::FactoryReset(reply) => {
             log::info!("factory reset");
+            keep.forget();
             let result = matter
                 .factory_reset(kv)
                 .map_err(|e| facade_error(&e))
@@ -1667,7 +1722,7 @@ mod tests {
     use crate::store::{FacadeKvStore, KeyIndex};
     use crate::table::{Changed, DESCRIPTOR, PARTS_LIST, Table};
 
-    use super::{notify_changed, notify_endpoints};
+    use super::{KeepCommissionable, OtherFabrics, notify_changed, notify_endpoints};
 
     const AGGREGATOR: EndpointId = EndpointId::new(1);
     const LIGHT: EndpointId = EndpointId::new(2);
@@ -1675,6 +1730,55 @@ mod tests {
     const ON_OFF: ClusterId = ClusterId::new(0x0006);
     /// `BasicInformation`, whose `ConfigurationVersion` the configuration bump reports.
     const BASIC_INFORMATION: u32 = 0x0028;
+
+    /// What a node loses decides, not that its table is empty: a fabric that was completed
+    /// counts, also while its certificate is being replaced, and is counted once. One in the
+    /// middle of its commissioning counts only on a node with a controller. A reset takes the
+    /// fabrics without a window in their place.
+    #[test]
+    fn the_last_fabric_counts_once_and_only_when_it_was_completed() {
+        const NONE: OtherFabrics = OtherFabrics {
+            any: false,
+            completed: false,
+        };
+        const PENDING: OtherFabrics = OtherFabrics {
+            any: true,
+            completed: false,
+        };
+        const COMPLETED: OtherFabrics = OtherFabrics {
+            any: true,
+            completed: true,
+        };
+        let on = |had, controller, course: &[OtherFabrics]| -> Vec<bool> {
+            let keep = KeepCommissionable {
+                had: std::cell::Cell::new(had),
+            };
+            course
+                .iter()
+                .map(|now| keep.lost_the_last(*now, controller))
+                .collect()
+        };
+        for controller in [false, true] {
+            assert_eq!(on(NONE, controller, &[NONE, NONE]), [false, false]);
+            assert_eq!(
+                on(COMPLETED, controller, &[COMPLETED, NONE, NONE]),
+                [false, true, false]
+            );
+            assert_eq!(
+                on(NONE, controller, &[PENDING, COMPLETED, PENDING, NONE]),
+                [false, false, false, true]
+            );
+            assert_eq!(
+                on(NONE, controller, &[PENDING, NONE, NONE]),
+                [false, controller, false]
+            );
+            let keep = KeepCommissionable {
+                had: std::cell::Cell::new(COMPLETED),
+            };
+            keep.forget();
+            assert!(!keep.lost_the_last(NONE, controller));
+        }
+    }
 
     fn light(id: EndpointId, parent: Option<EndpointId>) -> EndpointDescription {
         EndpointDescription {
