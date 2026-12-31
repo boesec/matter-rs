@@ -202,10 +202,12 @@ pub(crate) fn run(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
         Err(error) => return fail(&format!("{}: {error}", output.display())),
     };
 
-    if !plan.append.is_empty()
-        && let Err(error) = append(&path, &output, &plan.append, existing.is_some())
-    {
-        return fail(&format!("cannot write {}: {error}", output.display()));
+    let mut missed = Vec::new();
+    if !plan.append.is_empty() {
+        missed = match append(&path, &output, &plan.append, existing.is_some()) {
+            Ok(missed) => missed,
+            Err(error) => return fail(&format!("cannot write {}: {error}", output.display())),
+        };
     }
 
     print!("{}", plan.report);
@@ -231,6 +233,9 @@ pub(crate) fn run(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
         adapter_id,
         adapter,
     );
+    if let Some(note) = group_note(&missed) {
+        println!("{note}");
+    }
     ExitCode::SUCCESS
 }
 
@@ -267,47 +272,162 @@ fn notes(
     }
 }
 
+/// A new file or directory that could not be given the group it should have.
+#[cfg_attr(not(unix), allow(dead_code))] // Only Unix has groups.
+#[derive(Debug, PartialEq, Eq)]
+struct Missed {
+    path: PathBuf,
+    group: u32,
+}
+
+/// What to say about the files and directories that did not get their group.
+fn group_note(missed: &[Missed]) -> Option<String> {
+    let named: Vec<String> = missed
+        .iter()
+        .map(|missed| format!("{} (group id {})", missed.path.display(), missed.group))
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "note: cannot set the group of {}; no group has access to what has another one, so \
+             the service may be unable to read the devices file. Set the group named and give it \
+             read access.",
+            named.join(", ")
+        )
+    })
+}
+
 /// Appends `text` to the devices file, or creates the file with it. An existing file is opened
-/// for appending only, so nothing that is in it can change, and it keeps its mode. `config` is
-/// the configuration file the devices file belongs to.
-fn append(config: &Path, path: &Path, text: &str, exists: bool) -> io::Result<()> {
-    let mut file = if exists {
-        OpenOptions::new().append(true).open(path)?
+/// for appending only, so nothing that is in it can change, and it keeps its mode and group.
+/// `config` is the configuration file the devices file belongs to. Returns what was created
+/// and could not be given its group.
+fn append(config: &Path, path: &Path, text: &str, exists: bool) -> io::Result<Vec<Missed>> {
+    let (mut file, missed) = if exists {
+        (OpenOptions::new().append(true).open(path)?, Vec::new())
     } else {
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent)?;
-        }
         create(config, path)?
     };
     file.write_all(text.as_bytes())?;
-    file.sync_all()
+    file.sync_all()?;
+    Ok(missed)
 }
 
-/// Creates the devices file, empty, with the read and write bits of the configuration file.
+/// Creates the devices file, empty, and the directories that are missing above it.
+///
 /// The command may run as root and the service that reads the file as another user, so the
-/// umask must not decide; and the devices file must not be open to more than the configuration
-/// is. It starts closed and gets the bits on the open handle, which the umask does not touch.
+/// umask and the group of who runs it must not decide. The file gets the group and the read and
+/// write bits of the configuration file, a new directory the group and the permission bits of
+/// the directory of the configuration file, and so neither is open to more than those are.
+/// What exists is not changed.
 #[cfg(unix)]
-fn create(config: &Path, path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+fn create(config: &Path, path: &Path) -> io::Result<(File, Vec<Missed>)> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-    let mode = fs::metadata(config)?.permissions().mode() & 0o666;
+    let of_file = fs::metadata(config)?;
+    let of_directory = fs::metadata(
+        config
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?;
+    let made = make_directories(path)?;
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(mode))?;
-    Ok(file)
+    let mut missed = Vec::new();
+    missed.extend(hand_over(
+        &file,
+        path,
+        of_file.gid(),
+        of_file.mode() & 0o666,
+    )?);
+    // The deepest first: the mode of one above may close the way to those below.
+    let owner = file.metadata()?.uid();
+    for directory in made {
+        let handle = File::open(&directory)?;
+        // The command may be root in a directory that the service can write to: only what is
+        // still the directory made here, and not one a link put in its place leads to, is
+        // changed.
+        let opened = handle.metadata()?;
+        let named = fs::symlink_metadata(&directory)?;
+        if !named.is_dir()
+            || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
+            || opened.uid() != owner
+        {
+            return Err(io::Error::other(format!(
+                "{} was replaced while it was set up",
+                directory.display()
+            )));
+        }
+        missed.extend(hand_over(
+            &handle,
+            &directory,
+            of_directory.gid(),
+            of_directory.mode() & 0o777,
+        )?);
+    }
+    Ok((file, missed))
 }
 
-/// Creates the devices file, empty. There are no mode bits to take over from the configuration.
+/// Makes the directories that are missing above `path`, closed to all but their owner, and
+/// returns them, the deepest first.
+#[cfg(unix)]
+fn make_directories(path: &Path) -> io::Result<Vec<PathBuf>> {
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    let mut missing = Vec::new();
+    for directory in path
+        .ancestors()
+        .skip(1)
+        .take_while(|directory| !directory.as_os_str().is_empty())
+    {
+        if directory.try_exists()? {
+            break;
+        }
+        missing.push(directory);
+    }
+    let mut made = Vec::new();
+    for directory in missing.into_iter().rev() {
+        match fs::DirBuilder::new().mode(0o700).create(directory) {
+            Ok(()) => made.push(directory.to_owned()),
+            // `new/..` is there as soon as `new` is.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    made.reverse();
+    Ok(made)
+}
+
+/// Gives what was just created its group and mode, through the open handle. When the group
+/// cannot be set (not root, not a member of it), the group bits are left out, as they would
+/// open it to another group, and that is returned.
+#[cfg(unix)]
+fn hand_over(handle: &File, path: &Path, group: u32, mode: u32) -> io::Result<Option<Missed>> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
+
+    let missed = handle.metadata()?.gid() != group && fchown(handle, None, Some(group)).is_err();
+    let mode = if missed { mode & !0o070 } else { mode };
+    handle.set_permissions(fs::Permissions::from_mode(mode))?;
+    Ok(missed.then(|| Missed {
+        path: path.to_owned(),
+        group,
+    }))
+}
+
+/// Creates the devices file, empty, and the directories that are missing above it. There are no
+/// mode bits or groups to take over from the configuration.
 #[cfg(not(unix))]
-fn create(_config: &Path, path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).open(path)
+fn create(_config: &Path, path: &Path) -> io::Result<(File, Vec<Missed>)> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    Ok((file, Vec::new()))
 }
 
 #[cfg(all(test, unix))]
@@ -379,6 +499,71 @@ mod tests {
         assert_eq!(mode(&devices), 0o600);
         assert_eq!(fs::read_to_string(&devices).unwrap(), "# old\n# more\n");
 
+        // Directories the command makes are like the one of the configuration file; the set-id
+        // and sticky bits are not taken over. One that is there is left as it is.
+        for (of_config, of_made) in [(0o750, 0o750), (0o2755, 0o755), (0o700, 0o700)] {
+            set(&scratch, of_config);
+            let there = scratch.join(format!("there-{of_config:o}"));
+            fs::create_dir(&there).unwrap();
+            set(&there, 0o711);
+            let devices = there.join("made/below/devices.toml");
+            append(&config, &devices, "# new\n", false).unwrap();
+            assert_eq!(mode(&there), 0o711);
+            assert_eq!(
+                mode(&there.join("made")),
+                of_made,
+                "directory {of_config:o}"
+            );
+            assert_eq!(
+                mode(&there.join("made/below")),
+                of_made,
+                "directory {of_config:o}"
+            );
+        }
+
+        set(&scratch, 0o700);
         fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    /// A group that cannot be set leaves the file without access for any group and is named;
+    /// root can set any group, and then the file has it, with the mode asked for.
+    #[test]
+    fn a_group_that_cannot_be_set_gets_no_access() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let path = std::env::temp_dir().join(format!("matter-rs-group-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let file = File::create_new(&path).unwrap();
+        let own = file.metadata().unwrap().gid();
+        let mode = || file.metadata().unwrap().permissions().mode() & 0o7777;
+
+        // The group it has already needs no change.
+        assert_eq!(hand_over(&file, &path, own, 0o660).unwrap(), None);
+        assert_eq!(mode(), 0o660);
+
+        // A group that this user is not a member of.
+        let other = own.wrapping_add(54_321);
+        match hand_over(&file, &path, other, 0o664).unwrap() {
+            Some(missed) => {
+                assert_eq!(
+                    missed,
+                    Missed {
+                        path: path.clone(),
+                        group: other
+                    }
+                );
+                assert_eq!(mode(), 0o604);
+                assert_eq!(file.metadata().unwrap().gid(), own);
+                let note = group_note(&[missed]).expect("a note");
+                assert!(note.contains(&format!("(group id {other})")), "{note}");
+                assert!(note.contains(&path.display().to_string()), "{note}");
+            }
+            None => {
+                assert_eq!(file.metadata().unwrap().gid(), other);
+                assert_eq!(mode(), 0o664);
+            }
+        }
+        assert_eq!(group_note(&[]), None);
+        fs::remove_file(&path).unwrap();
     }
 }

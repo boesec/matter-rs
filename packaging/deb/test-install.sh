@@ -7,7 +7,9 @@
 # of the package names and nobody anything else, that the system bus lets the service user make
 # the calls to wpa_supplicant the policy of the package names and no others, and nobody else
 # any, that the package leaves the settings of BlueZ alone while `matter-rs bluetooth` makes them
-# and takes them back, and the install, upgrade, remove and purge behaviour. Runs the same way in CI and locally.
+# and takes them back, that a devices file `matter-rs mqtt import-z2m` creates as root can be read
+# by the service user and not by others, and the install, upgrade, remove and purge behaviour.
+# Runs the same way in CI and locally, from a checkout: it takes a device list from the tests.
 #
 # Usage: packaging/deb/test-install.sh DEB [IMAGE]
 #   IMAGE defaults to debian:stable. The container engine is podman, or docker when there is no
@@ -16,9 +18,12 @@ set -euo pipefail
 
 deb="$(realpath "${1:?usage: test-install.sh DEB [IMAGE]}")"
 image="${2:-debian:stable}"
+devices="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../../crates/adapter-mqtt/tests/fixtures/z2m/devices.json"
+devices="$(realpath -e "$devices")"
 engine="${CONTAINER_ENGINE:-$(command -v podman >/dev/null 2>&1 && echo podman || echo docker)}"
 
-"$engine" run --rm -i -v "$deb:/pkg/matter-rs.deb:ro" "$image" bash -s <<'INNER'
+"$engine" run --rm -i -v "$deb:/pkg/matter-rs.deb:ro" -v "$devices:/pkg/devices.json:ro" \
+    "$image" bash -s <<'INNER'
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -594,6 +599,59 @@ kill "$standin"
 wait "$standin" 2>/dev/null || true
 kill "$(cat /run/dbus/pid)"
 rm -f /etc/dbus-1/system.d/test-strict-bluez.conf /run/dbus/pid
+
+step "a devices file the import creates as root is readable by the service, and by nobody else"
+apt-get install -y -qq --no-install-recommends mosquitto mosquitto-clients >/dev/null
+mosquitto -d -p 1883
+for _ in $(seq 100); do
+    if mosquitto_pub -r -q 1 -t zigbee2mqtt/bridge/devices -f /pkg/devices.json 2>/dev/null; then break; fi
+    sleep 0.1
+done
+mosquitto_sub -C 1 -W 5 -t zigbee2mqtt/bridge/devices >/dev/null || fail "no broker with the device list"
+# A copy of the configuration with an MQTT adapter, with the owner, group and mode of the original,
+# which names a devices file in a directory that is not there yet.
+import_config() { # TARGET DEVICES-FILE
+    { echo "devices_file = \"$2\""; cat "$cfg"
+        printf '\n[adapters.home]\nkind = "mqtt"\nurl = "mqtt://127.0.0.1:1883"\n'; } >"$1"
+    chgrp matter-rs "$1"
+    chmod 0640 "$1"
+}
+imported=/etc/matter-rs/imported
+import_config /etc/matter-rs/import.toml imported/devices.toml
+for mask in 022 077; do
+    rm -rf "$imported"
+    (umask "$mask" && matter-rs --config /etc/matter-rs/import.toml mqtt import-z2m) >/tmp/import.log 2>&1 ||
+        { cat /tmp/import.log >&2; fail "the import failed with umask $mask"; }
+    stat -c "umask $mask: %a %U %G %n" "$imported" "$imported/devices.toml"
+    [ "$(stat -c '%a %U %G' "$imported")" = "750 root matter-rs" ] || fail "new directory, umask $mask"
+    [ "$(stat -c '%a %U %G' "$imported/devices.toml")" = "640 root matter-rs" ] ||
+        fail "new devices file, umask $mask"
+    runuser -u matter-rs -- cat "$imported/devices.toml" >/dev/null ||
+        fail "the service user cannot read the devices file, umask $mask"
+    runuser -u matter-rs -- matter-rs validate /etc/matter-rs/import.toml >/dev/null ||
+        fail "the service user cannot use the imported configuration, umask $mask"
+    if runuser -u nobody -- cat "$imported/devices.toml" >/dev/null 2>&1; then
+        fail "another user can read the devices file, umask $mask"
+    fi
+    if grep -q "cannot set the group" /tmp/import.log; then fail "root could not set the group"; fi
+done
+# A user who is not in the group of the configuration: nothing is opened to another group, and
+# the command says which group is missing.
+elsewhere="$(mktemp -d)"
+chgrp matter-rs "$elsewhere"
+chown nobody "$elsewhere"
+chmod 0755 "$elsewhere"
+import_config "$elsewhere/config.toml" new/devices.toml
+chmod 0644 "$elsewhere/config.toml"
+(umask 022 && runuser -u nobody -- matter-rs --config "$elsewhere/config.toml" mqtt import-z2m) \
+    >/tmp/import.log 2>&1 || { cat /tmp/import.log >&2; fail "the import as nobody failed"; }
+stat -c 'as nobody: %a %U %G %n' "$elsewhere/new" "$elsewhere/new/devices.toml"
+[ "$(stat -c '%a %U %G' "$elsewhere/new")" = "705 nobody nogroup" ] || fail "new directory of nobody"
+[ "$(stat -c '%a %U %G' "$elsewhere/new/devices.toml")" = "604 nobody nogroup" ] || fail "new file of nobody"
+grep "cannot set the group" /tmp/import.log || { cat /tmp/import.log >&2; fail "no note about the group"; }
+[ "$(grep -c "cannot set the group" /tmp/import.log)" = 1 ] || fail "more than one note"
+rm -rf "$imported" /etc/matter-rs/import.toml "$elsewhere"
+pkill -x mosquitto
 
 step "upgrade (second install of the same package) keeps the configuration"
 before="$(sha256sum "$cfg")"
