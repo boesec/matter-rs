@@ -75,7 +75,7 @@ features or versions.
 ## Apple Home
 
 - Over Bluetooth, an iPad paired the bridge with the QR code after one setting of BlueZ was
-  changed. Without it Apple Home says "unable to connect to network" about a second after it has
+  changed, which `sudo matter-rs bluetooth setup` does. Without it Apple Home says "unable to connect to network" about a second after it has
   found the bridge: see
   [An iPhone or iPad](pairing-over-bluetooth.md#an-iphone-or-ipad). Typing the 11 digits was
   not tried there.

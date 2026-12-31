@@ -329,7 +329,10 @@ fn a_link_the_system_ended_is_explained_and_no_other() {
             .lines()
             .iter()
             .filter(|line| line.contains("doc/pairing-over-bluetooth.md"))
-            .inspect(|line| assert!(line.starts_with("WARN "), "{line}"))
+            .inspect(|line| {
+                assert!(line.starts_with("WARN "), "{line}");
+                assert!(line.contains("`matter-rs bluetooth setup`"), "{line}");
+            })
             .count()
     };
     let beacon = FakeBeacon::new();

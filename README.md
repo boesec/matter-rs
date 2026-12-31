@@ -380,7 +380,8 @@ structures of its devices and the `set` messages for them from `crates/adapter-m
 (target `mqtt_nodes`), the `set` messages for its groups from the same crate (target
 `mqtt_groups`), the stored record of its groups from `crates/controller/fuzz` (target
 `group_records`), the lines of a program of the process adapter from
-`crates/adapter-process/fuzz` (target `process_line`).
+`crates/adapter-process/fuzz` (target `process_line`), the configuration file of BlueZ that
+`matter-rs bluetooth` changes from `crates/matter-rs/fuzz` (target `bluez_conf`).
 
 ```sh
 cargo install --locked cargo-deny   # once

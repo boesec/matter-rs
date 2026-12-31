@@ -548,3 +548,34 @@ fn the_drop_in_for_wpa_supplicant_only_adds_its_bus_interface() {
         .collect();
     assert_eq!(found, expected);
 }
+
+/// The settings of `BlueZ` are made by whoever runs `matter-rs bluetooth setup`: no script of the
+/// package and no unit runs it or knows the file. The install test looks at the file itself, and
+/// the guide has the command and the way without it.
+#[test]
+fn the_package_never_changes_the_settings_of_bluez() {
+    for path in [
+        "packaging/deb/postinst",
+        "packaging/deb/prerm",
+        "packaging/deb/postrm",
+        "packaging/deb/build-deb.sh",
+        "packaging/systemd/matter-rs.service",
+    ] {
+        let text = read(&workspace_root().join(path));
+        for named in ["matter-rs bluetooth", "/etc/bluetooth", "main.conf"] {
+            assert!(!text.contains(named), "{path} names {named}");
+        }
+    }
+    let test = read(&workspace_root().join("packaging/deb/test-install.sh"));
+    assert!(test.contains("bluez_untouched install"));
+    assert!(test.contains("bluez_untouched purge"));
+    let guide = read(&workspace_root().join("doc/pairing-over-bluetooth.md"));
+    for named in [
+        "sudo matter-rs bluetooth setup",
+        "sudo matter-rs bluetooth undo",
+        "ReverseServiceDiscovery = false",
+        "sudo systemctl restart bluetooth",
+    ] {
+        assert!(guide.contains(named), "the guide does not name {named}");
+    }
+}

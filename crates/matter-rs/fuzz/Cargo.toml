@@ -1,6 +1,6 @@
 [package]
 name = "matter-rs-fuzz"
-description = "Fuzz targets of the service's control socket, run with cargo-fuzz."
+description = "Fuzz targets of the service binary, run with cargo-fuzz."
 version = "0.0.0"
 edition = "2024"
 license = "Apache-2.0"
@@ -26,6 +26,13 @@ serde_json = "1"
 # `crates/config/fuzz/README.md` for how the fuzz crates are run, locally and in CI.
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "bluez_conf"
+path = "fuzz_targets/bluez_conf.rs"
+test = false
+doc = false
+bench = false
 
 [[bin]]
 name = "control_lines"

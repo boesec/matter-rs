@@ -269,7 +269,17 @@ log says at the level `debug` how often a connection dropped. When that does not
 - Bring the two nearer to each other. A USB adapter on an extension cable, away from USB 3
   ports and disks, hears more than one in the back of the machine.
 - Have the system bear longer gaps. Linux gives up a connection after 420 ms in which nothing
-  was heard, which is little on a weak signal. BlueZ sets another time in
+  was heard, which is little on a weak signal. One command makes that 4 seconds, once and as
+  root:
+
+  ```sh
+  sudo matter-rs bluetooth setup
+  ```
+
+  It shows what it changes, asks, and restarts BlueZ, which disconnects the Bluetooth devices
+  connected to the machine. It also makes the setting an iPhone or iPad needs to pair the bridge;
+  `sudo matter-rs bluetooth undo` takes both back. All about it:
+  [The command](pairing-over-bluetooth.md#the-command). By hand it is this in
   `/etc/bluetooth/main.conf`, in units of 10 ms:
 
   ```ini
@@ -279,7 +289,10 @@ log says at the level `debug` how often a connection dropped. When that does not
 
   and `systemctl restart bluetooth` applies the 4 seconds. This is a setting of the machine
   with the controller, for every Bluetooth LE connection it makes, and only root can change
-  it: BlueZ offers a program nothing for it, so the service cannot do it itself.
+  it: BlueZ offers a program nothing for it, so the service cannot do it itself. The time has to
+  be longer than twice `MaxConnectionInterval` (units of 1.25 ms) times one more than
+  `ConnectionLatency`, should the file set these. BlueZ 5.56 or later has the setting under this
+  name.
 
 **A device with a desktop.** PipeWire's session manager WirePlumber, which runs on desktops and
 on Raspberry Pi OS with a desktop, offers a Bluetooth MIDI service on its machine. The BlueZ

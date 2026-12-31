@@ -99,7 +99,7 @@ run fuzz-ui-core check --manifest-path crates/ui-core/fuzz/Cargo.toml --bins
 run fuzz-paa check --manifest-path crates/paa/fuzz/Cargo.toml --bins
 run fuzz-engine-rsmatter check --manifest-path crates/engine-rsmatter/fuzz/Cargo.toml --bins
 run fuzz-controller check --manifest-path crates/controller/fuzz/Cargo.toml --bins
-# This one includes a source file of the binary, so a feature that the file names and the fuzz
+# This one includes source files of the binary, so a feature that a file names and the fuzz
 # crate does not declare shows up as a warning.
 run fuzz-matter-rs check --config "build.warnings='deny'" \
     --manifest-path crates/matter-rs/fuzz/Cargo.toml --bins

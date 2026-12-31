@@ -1067,3 +1067,60 @@ fn the_agent_is_started_with_what_the_table_says() {
     }
     let _ = fs::remove_dir_all(&directory);
 }
+
+/// A build without Bluetooth has nothing of the command that prepares `BlueZ` but the answer
+/// which feature is missing.
+#[cfg(not(feature = "ble"))]
+#[test]
+fn the_bluetooth_command_needs_the_feature() {
+    for arguments in [
+        &["bluetooth"][..],
+        &["bluetooth", "show"],
+        &["bluetooth", "setup", "--dry-run"],
+    ] {
+        let output = run(matter_rs()
+            .args(arguments)
+            .stdin(std::process::Stdio::null()));
+        assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+        assert!(
+            text(&output.stderr).contains("this build has no Bluetooth (feature `ble`)"),
+            "{}",
+            describe(&output)
+        );
+        assert!(output.stdout.is_empty(), "{}", describe(&output));
+    }
+    let help = text(&run(matter_rs().arg("--help")).stdout);
+    assert!(!help.contains("bluetooth"), "{help}");
+}
+
+/// With the feature the command is there. What it does is tested beside its code, on files of
+/// the tests: here the file would be the one of the machine, so nothing but the help is run.
+#[cfg(feature = "ble")]
+#[test]
+fn the_bluetooth_command_explains_itself_with_the_feature() {
+    let help = |arguments: &[&str]| {
+        let output = run(matter_rs().args(arguments));
+        assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+        text(&output.stdout)
+    };
+    assert!(help(&["--help"]).contains("bluetooth"));
+    let about = help(&["bluetooth", "--help"]);
+    for part in [
+        "ReverseServiceDiscovery = false",
+        "ConnectionSupervisionTimeout = 400",
+        "/etc/bluetooth/main.conf",
+        "disconnects",
+        "Exit codes",
+    ] {
+        assert!(about.contains(part), "{part} is not in {about}");
+    }
+    for command in ["setup", "undo"] {
+        let options = help(&["bluetooth", command, "--help"]);
+        assert!(
+            options.contains("--yes") && options.contains("--dry-run"),
+            "{options}"
+        );
+    }
+    let output = run(matter_rs().args(["bluetooth", "show", "--yes"]));
+    assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+}

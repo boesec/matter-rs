@@ -73,9 +73,10 @@ only, and that works with the setting under [An iPhone or iPad](#an-iphone-or-ip
 3. Print the pairing code, where nobody else reads it:
    `sudo matter-rs pairing-info /etc/matter-rs/config.toml`. Run it on a terminal, which shows
    the QR code; keep the output, or a photo of the picture, for step 7.
-4. **Only if an iPhone or iPad is to pair it:** change one setting of BlueZ and restart it, as
-   described under [An iPhone or iPad](#an-iphone-or-ipad). Without it Apple Home says "unable
-   to connect to network" about a second after it has found the bridge.
+4. **Only if an iPhone or iPad is to pair it:** `sudo matter-rs bluetooth setup`, once. It
+   changes two settings of BlueZ and restarts it, see
+   [An iPhone or iPad](#an-iphone-or-ipad). Without it Apple Home says "unable to connect to
+   network" about a second after it has found the bridge.
 5. Start the service: `sudo systemctl start matter-rs`. It starts without a network: the unit
    waits only until NetworkManager has looked at its connections, a few seconds after a
    boot. (Where `systemd-networkd` runs as well and has an interface configured that gets no
@@ -121,7 +122,57 @@ The reason is not in the pairing. BlueZ reads the services of whoever connects t
 the battery level among them. An iPhone or iPad gives that only to what is paired with it over
 Bluetooth, which Matter does not need; it refuses, and Linux ends the connection. A program cannot
 keep BlueZ from it, so the service cannot do it for you, and the package changes no file of
-BlueZ. The remedy is one setting:
+BlueZ. The remedy is one setting, which a command makes once and as root:
+
+```sh
+sudo matter-rs bluetooth setup
+```
+
+It shows what it changes in `/etc/bluetooth/main.conf`, asks, writes the file and restarts BlueZ.
+**Bluetooth devices connected to the machine are disconnected by that**, a keyboard too. The
+service notices the restart and advertises again after about ten seconds; then pair again. An iPad
+with Apple Home and the QR code went through with this setting.
+
+The service writes a warning into its log when it sees the case (`journalctl -u matter-rs`):
+"the Bluetooth connection to a commissioner ended after 1.0 s, before the pairing was complete".
+
+### The command
+
+`matter-rs bluetooth setup` makes two settings, whatever the machine is used for:
+
+| Setting | What for |
+|---|---|
+| `ReverseServiceDiscovery = false` in `[General]` | An iPhone or iPad can pair the bridge |
+| `ConnectionSupervisionTimeout = 400` in `[LE]` | The [controller](controller.md#bluetooth) keeps a connection with a weak signal: 4 s without a sign of the other side instead of 420 ms |
+
+| Command | What it does |
+|---|---|
+| `sudo matter-rs bluetooth setup` | Shows the change, asks, writes, restarts BlueZ. When both settings are in place it writes nothing and restarts nothing |
+| `sudo matter-rs bluetooth undo` | Puts back what `setup` changed, the same way |
+| `matter-rs bluetooth show` | Says which of the two are in place |
+
+`--yes` does not ask, for a script; without a terminal and without `--yes` nothing is changed.
+`--dry-run` only shows what would change. Like `show` it needs no root.
+
+- **Nothing else in the file changes.** Above each line it writes, the command puts a comment that
+  says so and holds the line that was there before. `undo` goes by these comments, so it puts back
+  these lines only, and leaves a line alone that somebody else changed since.
+- **A copy** of the file as it was is kept beside it, `main.conf.before-matter-rs`. It is for you:
+  the command never puts it back. `undo` deletes it when the file is again what it was.
+- **An upgrade of `bluez`** can bring a new `main.conf` and asks which one to keep. Keep yours, or
+  take the new one and run `setup` again.
+- **After `undo`** Linux keeps the 4 s for the Bluetooth adapters it knows until the machine is
+  restarted or the adapter is plugged in again: BlueZ tells it only what is in the file.
+- **It refuses**, and changes nothing, where BlueZ could not read the file anyway because of a
+  wrong line in it, and where the file has a `MaxConnectionInterval` or `ConnectionLatency` that
+  does not go with 4 s.
+- **The package never runs it**, neither when it is installed nor when it is removed. Run `undo`
+  before you remove the package.
+- On a machine without systemd it writes the file and leaves the restart of BlueZ to you.
+
+### By hand
+
+The same without the command, or only this one setting:
 
 1. In `/etc/bluetooth/main.conf`, in the section `[General]`, set
 
@@ -137,15 +188,15 @@ BlueZ. The remedy is one setting:
    ```
 
 2. Restart BlueZ: `sudo systemctl restart bluetooth`. Bluetooth devices connected to the
-   machine are disconnected by that. The service notices and advertises again after about ten
-   seconds.
-3. Pair again. An iPad with Apple Home and the QR code went through with this setting.
+   machine are disconnected by that.
 
-The service writes a warning into its log when it sees the case (`journalctl -u matter-rs`):
-"the Bluetooth connection to a commissioner ended after 1.0 s, before the pairing was complete".
+The command takes a setting made by hand for what it is: it has nothing to change there, and
+`undo` leaves it.
 
-**What the setting costs.** BlueZ no longer looks at what a device offers that connects to this
-machine by itself. Nothing changes for devices this machine connects to at a request, so a
+### What the setting costs
+
+With `ReverseServiceDiscovery = false` BlueZ no longer looks at what a device offers that connects
+to this machine by itself. Nothing changes for devices this machine connects to at a request, so a
 matter-rs [controller](controller.md#bluetooth) on it still commissions over Bluetooth. A
 machine that does nothing else with Bluetooth loses nothing. To know otherwise:
 
@@ -162,7 +213,8 @@ machine that does nothing else with Bluetooth loses nothing. To know otherwise:
   it.
 
 The setting is needed for pairing over Bluetooth only. It can be taken back once the bridge is
-paired, and is needed again for the next iPhone or iPad that pairs it over Bluetooth.
+paired (`sudo matter-rs bluetooth undo`), and is needed again for the next iPhone or iPad that
+pairs it over Bluetooth.
 
 ## A machine with wpa_supplicant
 
@@ -273,7 +325,8 @@ attempt.
 ## When pairing fails
 
 **Apple Home says "unable to connect to network" about a second after it has found the bridge.**
-BlueZ ended the connection, see [An iPhone or iPad](#an-iphone-or-ipad).
+BlueZ ended the connection: `sudo matter-rs bluetooth setup`, once, and pair again. See
+[An iPhone or iPad](#an-iphone-or-ipad).
 
 **The phone searches and never connects after the 11 digits were typed.** Scan the QR code, see
 [The pairing code](#the-pairing-code).
@@ -284,7 +337,8 @@ weak: bring the commissioner nearer. While its window is open the node advertise
 specification asks. That needs BlueZ 5.56 or later; an older one advertises every 1.28 seconds,
 the default of Linux, and is found more slowly. A commissioner that runs on Linux gives up a
 connection after a gap of 420 ms; see
-[A weak signal](controller.md#bluetooth) for the setting that changes it there.
+[A weak signal](controller.md#bluetooth) for the setting that changes it there; where
+matter-rs is installed, `sudo matter-rs bluetooth setup` makes it.
 
 **A Linux commissioner connects and the connection ends at once, although the signal is good.**
 On a machine with a desktop (Raspberry Pi OS with a desktop among them) the session manager of
