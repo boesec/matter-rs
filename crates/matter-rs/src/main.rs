@@ -16,6 +16,8 @@
 //! writes the devices of a `Zigbee2MQTT` instance into a devices file (see the `import` module).
 //! `matter-rs commissioning open|close` (Unix) asks the running service to open or close its
 //! commissioning window (see the `commissioning` module).
+//! `matter-rs bluetooth setup|undo|show` (Cargo feature `ble`, Linux) makes, takes back and
+//! shows two settings of the Bluetooth service of the machine (see the `bluetooth_setup` module).
 //!
 //! Exit codes: 0 on success (a valid file, warnings allowed; a clean stop of `run`), 1 when the
 //! command failed (an invalid or unreadable file, a file that already exists, a node that could
@@ -35,6 +37,8 @@ use std::io::{self, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[cfg(all(feature = "ble", target_os = "linux"))]
+mod bluetooth_setup;
 #[cfg(feature = "role-bridge")]
 mod commissioning;
 #[cfg(feature = "role-controller")]
@@ -75,7 +79,8 @@ const EXIT_FAILURE: u8 = 1;
     feature = "z2m-import",
     feature = "role-controller",
     feature = "thread",
-    unix
+    feature = "ble",
+    target_os = "linux"
 )))]
 const EXIT_USAGE: u8 = 2;
 
@@ -207,6 +212,60 @@ enum Command {
         #[command(subcommand)]
         command: GroupsCommand,
     },
+    /// Prepare the Bluetooth service of this machine, `BlueZ`, for matter-rs (Cargo feature
+    /// `ble`, Linux), once and as root; see --help.
+    #[cfg(feature = "ble")]
+    #[command(long_about = BLUETOOTH_ABOUT)]
+    Bluetooth {
+        #[command(subcommand)]
+        command: BluetoothCommand,
+    },
+}
+
+/// The long help of `bluetooth`.
+#[cfg(feature = "ble")]
+const BLUETOOTH_ABOUT: &str = "Prepare the Bluetooth service of this machine, BlueZ, for matter-rs.
+
+`sudo matter-rs bluetooth setup`, run once, makes two settings in /etc/bluetooth/main.conf, which only root can change, and restarts BlueZ:
+
+- `ReverseServiceDiscovery = false` in the section [General]: an iPhone or iPad can pair the bridge over Bluetooth. Without it BlueZ asks the phone for its battery level, the phone refuses, and the connection ends after a second.
+- `ConnectionSupervisionTimeout = 400` in the section [LE]: a Bluetooth LE connection this machine makes bears gaps of 4 seconds instead of 420 ms, so the controller can commission a device with a weak signal.
+
+It first shows what it changes and asks. `--yes` does not ask; without a terminal and without `--yes` nothing is changed. `--dry-run` only shows, and needs no root. The restart disconnects the Bluetooth devices that are connected to the machine, keyboards and headphones too. When both settings are in place already, nothing is written and nothing is restarted.
+
+Everything else in the file stays as it is. Above each line the command writes a comment that says so and holds the line that was there before. `undo` goes by these comments: it puts back exactly these lines and leaves alone what somebody else changed since. The file as it was before is kept beside it as main.conf.before-matter-rs; `undo` deletes that copy when the file is as before.
+
+`show` says which of the settings are in place; it changes nothing and needs no root.
+
+The command does not talk to the matter-rs service. Neither the service nor the package runs it, and removing the package does not take the settings back: run `undo` before.
+
+Exit codes: 0 when the file is as asked for, also when there was nothing to do, and after `show` and `--dry-run`; 1 when nothing was changed (not root, answered with no, no terminal, a file BlueZ cannot read) or BlueZ could not be restarted; 2 on wrong usage, on another system than Linux and in a build without the feature. On a machine without systemd BlueZ is not restarted; the command says so and ends with 0.";
+
+#[cfg(feature = "ble")]
+#[derive(Debug, Subcommand)]
+enum BluetoothCommand {
+    /// Make the two settings and restart `BlueZ`, after a question.
+    Setup(BluetoothChange),
+    /// Take back what `setup` changed and restart `BlueZ`, after a question.
+    Undo(BluetoothChange),
+    /// Say which of the settings are in place.
+    Show,
+}
+
+/// The options of `bluetooth setup` and `bluetooth undo`.
+#[cfg(feature = "ble")]
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(dead_code, reason = "read where BlueZ is")
+)]
+#[derive(Debug, Clone, Copy, clap::Args)]
+struct BluetoothChange {
+    /// Do not ask.
+    #[arg(long)]
+    yes: bool,
+    /// Show what would change and change nothing.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 /// The long help of `groups`.
@@ -871,12 +930,12 @@ enum ImportLayout {
 }
 
 fn main() -> ExitCode {
-    #[cfg(all(feature = "role-controller", feature = "thread"))]
+    #[cfg(all(feature = "role-controller", feature = "thread", feature = "ble"))]
     let cli = Cli::parse();
-    // A build without the controller or without Thread networks has nothing of the command
+    // A build without the controller, Thread networks or Bluetooth has nothing of the command
     // that operates them, not even its name; it still answers with the reason instead of as
     // an unknown command.
-    #[cfg(not(all(feature = "role-controller", feature = "thread")))]
+    #[cfg(not(all(feature = "role-controller", feature = "thread", feature = "ble")))]
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         if error.kind() == ErrorKind::InvalidSubcommand {
             #[cfg(not(feature = "role-controller"))]
@@ -887,10 +946,19 @@ fn main() -> ExitCode {
                 );
                 std::process::exit(i32::from(EXIT_USAGE));
             }
+            #[cfg(not(feature = "thread"))]
             if std::env::args().any(|argument| argument == "thread") {
                 eprintln!(
                     "error: this build keeps no Thread networks (feature `thread`); `matter-rs \
                      thread` needs a build that has it"
+                );
+                std::process::exit(i32::from(EXIT_USAGE));
+            }
+            #[cfg(not(feature = "ble"))]
+            if std::env::args().any(|argument| argument == "bluetooth") {
+                eprintln!(
+                    "error: this build has no Bluetooth (feature `ble`); `matter-rs bluetooth` \
+                     needs a build that has it"
                 );
                 std::process::exit(i32::from(EXIT_USAGE));
             }
@@ -967,7 +1035,36 @@ fn main() -> ExitCode {
             json,
             command,
         } => groups(cli.config, state_dir, json, command),
+        #[cfg(feature = "ble")]
+        Command::Bluetooth { command } => bluetooth(&command),
     }
+}
+
+/// Makes, takes back or shows the settings of `BlueZ`.
+#[cfg(all(feature = "ble", target_os = "linux"))]
+fn bluetooth(command: &BluetoothCommand) -> ExitCode {
+    use bluetooth_setup::{Action, How};
+
+    let how = |change: &BluetoothChange| How {
+        yes: change.yes,
+        dry_run: change.dry_run,
+    };
+    bluetooth_setup::run(match command {
+        BluetoothCommand::Setup(change) => Action::Setup(how(change)),
+        BluetoothCommand::Undo(change) => Action::Undo(how(change)),
+        BluetoothCommand::Show => Action::Show,
+    })
+}
+
+/// Another system keeps the subcommand, so that it answers with the reason instead of as an
+/// unknown command.
+#[cfg(all(feature = "ble", not(target_os = "linux")))]
+fn bluetooth(_command: &BluetoothCommand) -> ExitCode {
+    eprintln!(
+        "error: `matter-rs bluetooth` is for Linux only: it changes settings of BlueZ, the \
+         Bluetooth service of Linux"
+    );
+    ExitCode::from(EXIT_USAGE)
 }
 
 /// Asks the controller of the running service about its groups.
