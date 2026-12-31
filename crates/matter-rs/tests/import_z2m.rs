@@ -182,11 +182,26 @@ fn import_writes_the_devices_file_the_configuration_includes() {
     // the configuration file.
     let path = config(&directory, port, "devices_file = \"devices.toml\"\n\n");
     let devices = directory.join("devices.toml");
+    // A configuration closed to everybody else, so that the new file must be as well.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("close the file");
+    }
 
     let output = import(&path).output().expect("run the import");
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     let stdout = text(&output.stdout);
     let written = fs::read_to_string(&devices).expect("the devices file is written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&devices)
+            .expect("the file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o600, "the mode of the configuration file");
+    }
 
     // Every supported kind arrives, each table with a comment that says what was mapped.
     for kind in [

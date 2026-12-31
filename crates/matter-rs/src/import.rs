@@ -8,7 +8,7 @@
 //! import found but did not write is reported on standard output.
 
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -203,7 +203,7 @@ pub(crate) fn run(config: Option<PathBuf>, args: &ImportArgs) -> ExitCode {
     };
 
     if !plan.append.is_empty()
-        && let Err(error) = append(&output, &plan.append, existing.is_some())
+        && let Err(error) = append(&path, &output, &plan.append, existing.is_some())
     {
         return fail(&format!("cannot write {}: {error}", output.display()));
     }
@@ -268,11 +268,11 @@ fn notes(
 }
 
 /// Appends `text` to the devices file, or creates the file with it. An existing file is opened
-/// for appending only, so nothing that is in it can change.
-fn append(path: &Path, text: &str, exists: bool) -> io::Result<()> {
-    let mut options = OpenOptions::new();
-    if exists {
-        options.append(true);
+/// for appending only, so nothing that is in it can change, and it keeps its mode. `config` is
+/// the configuration file the devices file belongs to.
+fn append(config: &Path, path: &Path, text: &str, exists: bool) -> io::Result<()> {
+    let mut file = if exists {
+        OpenOptions::new().append(true).open(path)?
     } else {
         if let Some(parent) = path
             .parent()
@@ -280,9 +280,105 @@ fn append(path: &Path, text: &str, exists: bool) -> io::Result<()> {
         {
             fs::create_dir_all(parent)?;
         }
-        options.write(true).create_new(true);
-    }
-    let mut file = options.open(path)?;
+        create(config, path)?
+    };
     file.write_all(text.as_bytes())?;
     file.sync_all()
+}
+
+/// Creates the devices file, empty, with the read and write bits of the configuration file.
+/// The command may run as root and the service that reads the file as another user, so the
+/// umask must not decide; and the devices file must not be open to more than the configuration
+/// is. It starts closed and gets the bits on the open handle, which the umask does not touch.
+#[cfg(unix)]
+fn create(config: &Path, path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let mode = fs::metadata(config)?.permissions().mode() & 0o666;
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    Ok(file)
+}
+
+/// Creates the devices file, empty. There are no mode bits to take over from the configuration.
+#[cfg(not(unix))]
+fn create(_config: &Path, path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    use super::*;
+
+    /// The command may run as root under a strict umask, while the service that has to read
+    /// the devices file runs as another user: a new file gets the read and write bits of the
+    /// configuration file, whatever the umask says, and so is never open to more than that
+    /// one. The umask belongs to the whole process, so the test runs once more in processes
+    /// of their own, which a shell starts with a strict and with an open one.
+    #[test]
+    fn a_new_devices_file_has_the_mode_of_the_configuration() {
+        const UMASK: &str = "MATTER_RS_TEST_UMASK";
+        let name = "a_new_devices_file_has_the_mode_of_the_configuration";
+        if std::env::var_os(UMASK).is_none() {
+            let module = module_path!();
+            let module = module.split_once("::").map_or(module, |(_, path)| path);
+            for umask in ["077", "000"] {
+                let output = Command::new("sh")
+                    .args(["-c", &format!(r#"umask {umask}; exec "$0" "$@""#)])
+                    .arg(std::env::current_exe().expect("the test binary"))
+                    .args([&format!("{module}::{name}"), "--exact", "--nocapture"])
+                    .env(UMASK, umask)
+                    .output()
+                    .expect("the shell starts");
+                let said = String::from_utf8_lossy(&output.stdout);
+                print!("{said}{}", String::from_utf8_lossy(&output.stderr));
+                assert!(output.status.success(), "umask {umask} failed, see above");
+                assert!(said.contains("1 passed"), "{name} did not run");
+            }
+            return;
+        }
+
+        let scratch = std::env::temp_dir().join(format!("matter-rs-import-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(&scratch).unwrap();
+        let config = scratch.join("config.toml");
+        fs::write(&config, "").unwrap();
+        let set = |path: &Path, mode: u32| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        // Of the configuration's mode only reading and writing are taken over.
+        for (of_config, of_devices) in [
+            (0o640, 0o640),
+            (0o600, 0o600),
+            (0o644, 0o644),
+            (0o400, 0o400),
+            (0o750, 0o640),
+        ] {
+            set(&config, of_config);
+            let devices = scratch.join(format!("{of_config:o}.toml"));
+            append(&config, &devices, "# new\n", false).unwrap();
+            assert_eq!(mode(&devices), of_devices, "configuration {of_config:o}");
+            assert_eq!(fs::read_to_string(&devices).unwrap(), "# new\n");
+        }
+
+        // A file that is there keeps its mode.
+        let devices = scratch.join("kept.toml");
+        fs::write(&devices, "# old\n").unwrap();
+        set(&devices, 0o600);
+        set(&config, 0o644);
+        append(&config, &devices, "# more\n", true).unwrap();
+        assert_eq!(mode(&devices), 0o600);
+        assert_eq!(fs::read_to_string(&devices).unwrap(), "# old\n# more\n");
+
+        fs::remove_dir_all(&scratch).unwrap();
+    }
 }
