@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+# The update helper on a real machine: a container with systemd, dpkg and a service unit, in
+# which a helper built for tests installs stub packages of the service.
+#
+#   crates/updater/tests/container/run.sh
+#
+# It needs podman (rootless is enough; CONTAINER_ENGINE names another engine), cargo, and the
+# Rust target x86_64-unknown-linux-musl. It changes nothing on the machine it is started on:
+# every dpkg and systemctl call runs inside the container. It builds the image
+# `matter-rs-updater-test` and leaves it for the next run (`podman rmi matter-rs-updater-test`
+# removes it); its container and its files are removed when it ends.
+#
+# What it does:
+#
+# - makes two throw-away key pairs and builds the helper's program for tests (feature
+#   `insecure-test-build`) so that it trusts the first one, into a target directory of its own;
+# - builds stub packages of the service inside the container (stub-package.sh), with the real
+#   maintainer scripts and the real unit, and wraps them into signed images on the host;
+# - installs the first package, starts the service, switches updates on, and then puts one
+#   offer after the other where the service would put it, as the user of the service.
+#
+# A power loss is the container killed with SIGKILL and started again. That ends every
+# process at once and boots the machine anew; what was written before stays, synced or not.
+# Whether the helper syncs what it must is not what this test sees.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$here/../../../.." && pwd)"
+engine="${CONTAINER_ENGINE:-podman}"
+cargo="${CARGO:-cargo}"
+image="matter-rs-updater-test"
+name="matter-rs-updater-test-$$"
+target="x86_64-unknown-linux-musl"
+work="$(mktemp -d)"
+out="$work/out"
+keys="$work/keys"
+home="/var/lib/matter-rs-update"
+drop="/var/lib/matter-rs/self-update"
+
+cleanup() {
+    "$engine" rm -f "$name" >/dev/null 2>&1 || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+
+say() { printf '%s\n' "$*"; }
+in_c() { "$engine" exec "$name" "$@"; }
+as_service() { "$engine" exec --user matter-rs "$name" "$@"; }
+
+fail() {
+    say "FAILED: $*"
+    say "--- status"
+    in_c cat "$home/status.json" 2>/dev/null || say "(none)"
+    say "--- package"
+    # shellcheck disable=SC2016 # the format is dpkg-query's, not the shell's
+    in_c dpkg-query -W -f '${db:Status-Abbrev}${Version}\n' matter-rs 2>&1 || true
+    say "--- log of the helper"
+    in_c journalctl -u matter-rs-update.service -n 60 --no-pager 2>&1 || true
+    exit 1
+}
+
+# ---- keys, helper, container -----------------------------------------------------------
+
+say "== keys and helper"
+mkdir -p "$out" "$keys"
+(cd "$root" && "$cargo" build --quiet --package matter-rs-xtask)
+xtask() { (cd "$root" && "$cargo" run --quiet --package matter-rs-xtask -- "$@"); }
+xtask update-key new "$keys/trusted" >/dev/null
+xtask update-key new "$keys/other" >/dev/null
+public_key="$(grep -v '^#' "$keys"/trusted/*.public | head -n 1)"
+(cd "$root" && MATTER_RS_UPDATE_TEST_KEY="$public_key" "$cargo" build --quiet --release \
+    --package matter-rs-updater --features insecure-test-build \
+    --bin matter-rs-update-test-build --target "$target" \
+    --target-dir "$root/target/updater-test")
+install -m 755 "$root/target/updater-test/$target/release/matter-rs-update-test-build" \
+    "$out/matter-rs-update"
+"$out/matter-rs-update" --version | grep -q 'TEST BUILD' || { say "not a test build"; exit 1; }
+
+say "== container"
+"$engine" build --quiet --tag "$image" --file "$here/Containerfile" "$here" >/dev/null
+"$engine" run --detach --name "$name" --systemd=always --network=none \
+    --security-opt label=disable \
+    --volume "$root:/repo:ro" --volume "$out:/out" "$image" >/dev/null
+
+wait_boot() {
+    for _ in $(seq 1 120); do
+        if in_c systemctl is-system-running 2>/dev/null | grep -Eq 'running|degraded'; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    say "FAILED: the container did not come up"
+    exit 1
+}
+wait_boot
+
+# ---- packages and images ---------------------------------------------------------------
+
+# package VERSION KIND
+package() { in_c /repo/crates/updater/tests/container/stub-package.sh "$1" "$2"; }
+
+# image VERSION [KEY [ARCH [FLOOR]]]: the package of VERSION as a signed image VERSION.ota.
+image() {
+    local key="${2:-trusted}" arch="${3:-amd64}" floor="${4:-1.0.0}"
+    # The private key goes through the environment, never through an argument.
+    MATTER_RS_UPDATE_SIGNING_KEY="$(cat "$keys/$key"/*.secret)" xtask update-image build \
+        --package "$out/matter-rs_$1_amd64.deb" --arch "$arch" --version "$1" \
+        --rollback-floor "$floor" --out "$out/$1.ota" >/dev/null
+    chmod a+r "$out/$1.ota"
+}
+
+# release VERSION KIND: package and image.
+release() {
+    package "$1" "$2"
+    image "$1"
+}
+
+# ---- what the test looks at ------------------------------------------------------------
+
+field() { in_c cat "$home/status.json" 2>/dev/null | sed -n "s/.*\"$1\":\"\\([^\"]*\\)\".*/\\1/p"; }
+# shellcheck disable=SC2016 # the format is dpkg-query's, not the shell's
+installed() { in_c dpkg-query -W -f '${db:Status-Abbrev}${Version}' matter-rs; }
+
+# The service's hands: puts FILE where an offer goes, written beside and then renamed.
+offer() {
+    in_c rm -f "$home/status.json"
+    as_service sh -c "mkdir -p $drop && cp /out/$1 $drop/offer.new && mv $drop/offer.new $drop/offer.ota"
+}
+
+# Until the helper has said how it ended and is no longer running.
+wait_done() {
+    for _ in $(seq 1 300); do
+        if in_c sh -c "test ! -e $home/journal \
+            && grep -q '\"phase\":null' $home/status.json 2>/dev/null \
+            && grep -q '\"last\":{' $home/status.json \
+            && systemctl show -p ActiveState --value matter-rs-update.service \
+                | grep -Eq '^(inactive|failed)\$'"; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail "the helper did not finish"
+}
+
+# The machine is whole: the package consistent, the service running the installed version,
+# the watch for offers alive, no offer left, state and configuration untouched.
+healthy() {
+    local version="$1" audit
+    audit="$(in_c dpkg --audit)"
+    [ -z "$audit" ] || fail "dpkg --audit: $audit"
+    for _ in $(seq 1 30); do
+        in_c systemctl -q is-active matter-rs.service && break
+        sleep 1
+    done
+    in_c systemctl -q is-active matter-rs.service || fail "the service is not active"
+    for _ in $(seq 1 10); do
+        [ "$(in_c tail -n 1 /var/lib/matter-rs/runs.log)" = "$version" ] && break
+        sleep 0.5
+    done
+    [ "$(in_c tail -n 1 /var/lib/matter-rs/runs.log)" = "$version" ] \
+        || fail "the service runs $(in_c tail -n 1 /var/lib/matter-rs/runs.log), not $version"
+    in_c systemctl -q is-active matter-rs-update.path || fail "the watch for offers is not active"
+    [ "$(in_c systemctl show -p Result --value matter-rs-update.service)" = success ] \
+        || fail "the unit of the helper failed"
+    in_c test ! -e "$drop/offer.ota" || fail "an offer is left"
+    in_c test ! -L "$drop/offer.ota" || fail "an offer is left"
+    [ "$(in_c sha256sum /var/lib/matter-rs/fabrics.dat /etc/matter-rs/config.toml)" = "$sums" ] \
+        || fail "the state or the configuration of the service changed"
+}
+
+# expect RESULT REASON VERSION: how the last attempt ended and what is installed.
+expect() {
+    local result reason
+    result="$(field result)"
+    reason="$(field reason)"
+    [ "$result" = "$1" ] || fail "result '$result', expected '$1'"
+    [ "$reason" = "$2" ] || fail "reason '$reason', expected '$2'"
+    [ "$(installed)" = "ii $3" ] || fail "installed '$(installed)', expected '$3'"
+    healthy "$3"
+}
+
+# update FILE RESULT REASON VERSION: one offer from the hands of the service to its end.
+update() {
+    offer "$1"
+    wait_done
+    expect "$2" "$3" "$4"
+    say "ok: $1 -> $2${3:+ ($3)}, installed $4"
+}
+
+# hostile NAME SCRIPT: SCRIPT, run as the service in its directory of offers, puts something
+# there that is no plain file. It must be refused and nothing may be installed.
+hostile() {
+    in_c rm -f "$home/status.json"
+    as_service sh -c "mkdir -p $drop && cd $drop && $2"
+    wait_done
+    expect refused "unsafe file" "$current"
+    say "ok: $1 -> refused (unsafe file)"
+}
+
+# timing BUSY_LIMIT: the waiting times of the helper, short enough for a test.
+timing() {
+    in_c sh -c "printf '%s\n' MATTER_RS_UPDATE_TEST_START_WINDOW=20 MATTER_RS_UPDATE_TEST_STABLE=6 \
+        MATTER_RS_UPDATE_TEST_BUSY_RETRY=2 MATTER_RS_UPDATE_TEST_BUSY_LIMIT=$1 \
+        >/etc/matter-rs-update-test.env"
+}
+
+# hold_lock SECONDS: another program holds the lock of the package manager.
+hold_lock() {
+    # shellcheck disable=SC2016 # a Perl program, with the seconds put in
+    "$engine" exec --detach "$name" perl -e 'use Fcntl;
+        open(my $f, "+>>", "/var/lib/dpkg/lock-frontend") or die;
+        my $lock = pack("s s q q i", F_WRLCK, 0, 0, 0, 0);
+        fcntl($f, F_SETLK, $lock) or die "lock: $!";
+        sleep '"$1"';' >/dev/null
+    sleep 1
+}
+
+# power_loss: every process dies at once and the machine boots again.
+power_loss() {
+    "$engine" kill --signal KILL "$name" >/dev/null
+    "$engine" start "$name" >/dev/null
+    wait_boot
+}
+
+# power_loss_at PHASE FILE: the offer FILE, and a power loss when the journal reaches PHASE.
+power_loss_at() {
+    in_c sh -c "echo $1 >$home/test-pause-at"
+    offer "$2"
+    for _ in $(seq 1 180); do
+        in_c test -e "$home/test-pause-at" || break
+        sleep 1
+    done
+    in_c test ! -e "$home/test-pause-at" || fail "the helper never reached '$1'"
+    [ "$(in_c sed -n 's/^phase=//p' "$home/journal")" = "$1" ] || fail "the journal is not at '$1'"
+    sleep 1
+    power_loss
+    wait_done
+}
+
+# ---- the first installation ------------------------------------------------------------
+
+say "== first installation"
+package 1.0.0 good
+in_c dpkg --install /out/matter-rs_1.0.0_amd64.deb >/dev/null
+[ "$(in_c systemctl is-enabled matter-rs-update.path)" = disabled ] \
+    || { say "FAILED: updates are on after an installation"; exit 1; }
+in_c systemctl start matter-rs.service
+for _ in $(seq 1 20); do
+    in_c test -e /var/lib/matter-rs/fabrics.dat && break
+    sleep 0.5
+done
+sums="$(in_c sha256sum /var/lib/matter-rs/fabrics.dat /etc/matter-rs/config.toml)"
+timing 600
+in_c /usr/lib/matter-rs/matter-rs-update enable >/dev/null
+in_c grep -q '"ready":true' "$home/status.json" || fail "the helper is not ready"
+in_c grep -q '"test_build":true' "$home/status.json" || fail "the helper does not say it is a test build"
+[ "$(in_c stat -c '%a %U' "$home")" = "711 root" ] || fail "the mode of the helper's directory"
+[ "$(in_c stat -c '%a %U' "$home/status.json")" = "644 root" ] || fail "the mode of the status file"
+current=1.0.0
+dpkg_log_lines() { in_c sh -c 'wc -l </var/log/dpkg.log'; }
+
+# ---- a good update ---------------------------------------------------------------------
+
+say "== a good update"
+release 1.0.1 good
+update 1.0.1.ota installed "" 1.0.1
+current=1.0.1
+in_c test ! -e "$home/work/staged" || fail "the copy of the offer is left"
+
+# ---- never installed -------------------------------------------------------------------
+
+say "== offers that are never installed"
+before="$(dpkg_log_lines)"
+
+head -c 5000 /dev/urandom >"$out/garbage.ota"
+chmod a+r "$out/garbage.ota"
+update garbage.ota refused "not an image" "$current"
+
+release 1.0.6 good
+cp "$out/1.0.6.ota" "$out/tampered.ota"
+# Its last byte, the last one of the package, becomes another one.
+last="$(tail -c 1 "$out/tampered.ota" | od -An -tu1 | tr -d ' ')"
+# shellcheck disable=SC2059 # the format is the byte, as an octal escape
+printf "\\$(printf '%03o' $(((last + 1) % 256)))" | dd of="$out/tampered.ota" bs=1 \
+    seek=$(($(stat -c %s "$out/tampered.ota") - 1)) conv=notrunc status=none
+update tampered.ota refused "digest mismatch" "$current"
+
+image 1.0.6 other
+update 1.0.6.ota refused "unknown key" "$current"
+
+image 1.0.6 trusted arm64
+update 1.0.6.ota refused "wrong architecture" "$current"
+
+# An image whose way back begins above the installed version.
+image 1.0.6 trusted amd64 1.0.2
+update 1.0.6.ota refused "no way back" "$current"
+
+image 1.0.0
+update 1.0.0.ota refused "not newer" "$current"
+update 1.0.1.ota refused "not newer" "$current"
+
+release 1.0.5 badconfig
+update 1.0.5.ota refused "pre-flight failed" "$current"
+
+say "== files that are no plain files"
+image 1.0.6
+hostile "a symbolic link to a good image" "ln -s /out/1.0.6.ota offer.ota"
+hostile "a FIFO" "mkfifo offer.ota"
+hostile "a directory with content" "mkdir offer.ota && touch offer.ota/inside"
+as_service sh -c "rm -rf $drop/offer.ota.refused-*"
+hostile "a hard link" "cp /out/1.0.6.ota kept && ln kept offer.ota"
+as_service rm -f "$drop/kept"
+hostile "a sparse file of a terabyte" "truncate -s 1T offer.ota"
+hostile "an empty file" ": >offer.ota"
+
+in_c rm -f "$home/status.json"
+as_service sh -c "cd /var/lib/matter-rs && mkdir elsewhere && cp /out/1.0.6.ota elsewhere/offer.ota \
+    && mv self-update moved-away && ln -s elsewhere self-update"
+wait_done
+expect refused "unsafe file" "$current"
+in_c test ! -L /var/lib/matter-rs/self-update || fail "the link in place of the directory is left"
+in_c test -e /var/lib/matter-rs/elsewhere/offer.ota || fail "the helper followed the link"
+as_service rm -rf /var/lib/matter-rs/elsewhere /var/lib/matter-rs/moved-away
+say "ok: a link in place of the directory of offers -> refused (unsafe file)"
+
+[ "$(dpkg_log_lines)" = "$before" ] || fail "the package manager was run for an offer that was refused"
+
+# ---- versions that do not start --------------------------------------------------------
+
+say "== versions that do not start"
+release 1.0.2 exits
+update 1.0.2.ota "rolled back" "did not start" "$current"
+in_c grep -qx 1.0.2 "$home/failed" || fail "the failed version is not remembered"
+update 1.0.2.ota refused "failed before" "$current"
+in_c /usr/lib/matter-rs/matter-rs-update forget-failed | grep 1.0.2 >/dev/null || fail "forget-failed"
+in_c test ! -e "$home/failed" || fail "the list of failed versions is left"
+
+release 1.0.3 silent
+update 1.0.3.ota "rolled back" "did not report alive" "$current"
+
+release 1.0.4 restarts
+update 1.0.4.ota "rolled back" "did not stay up" "$current"
+
+release 1.0.9 brokenhelper
+update 1.0.9.ota "rolled back" "helper self-test failed" "$current"
+in_c /usr/lib/matter-rs/matter-rs-update --self-test >/dev/null || fail "the helper of the version before is not back"
+
+# ---- a busy package manager ------------------------------------------------------------
+
+say "== a busy package manager"
+release 1.3.1 good
+hold_lock 8
+update 1.3.1.ota installed "" 1.3.1
+current=1.3.1
+# Without -q: grep reads to the end, so that journalctl is not cut off (pipefail).
+in_c journalctl -u matter-rs-update.service --no-pager | grep 'package manager is busy' >/dev/null \
+    || fail "the helper did not wait for the lock"
+
+release 1.3.2 good
+timing 6
+hold_lock 30
+update 1.3.2.ota refused "package manager busy" "$current"
+if in_c grep -qx 1.3.2 "$home/failed"; then
+    fail "a busy package manager counted against the version"
+fi
+timing 600
+sleep 25
+update 1.3.2.ota installed "" 1.3.2
+current=1.3.2
+
+# ---- power loss ------------------------------------------------------------------------
+
+say "== a power loss at every step"
+minor=0
+for phase in staged prepared installing watching committed; do
+    version="1.5.$minor"
+    minor=$((minor + 1))
+    release "$version" good
+    power_loss_at "$phase" "$version.ota"
+    expect installed "" "$version"
+    current="$version"
+    say "ok: power loss at '$phase' -> installed $version"
+done
+
+for phase in rolling-back rolled-back; do
+    version="1.6.$minor"
+    minor=$((minor + 1))
+    release "$version" exits
+    power_loss_at "$phase" "$version.ota"
+    expect "rolled back" "did not start" "$current"
+    say "ok: power loss at '$phase' -> rolled back, installed $current"
+done
+
+say "== a power loss while the package manager installs"
+release 1.7.0 slow
+offer 1.7.0.ota
+for _ in $(seq 1 120); do
+    case "$(installed)" in
+    "iF 1.7.0" | "iU 1.7.0") break ;;
+    esac
+    sleep 0.5
+done
+case "$(installed)" in
+"iF 1.7.0" | "iU 1.7.0") ;;
+*) fail "the package manager never was in the middle of the installation: $(installed)" ;;
+esac
+power_loss
+wait_done
+expect installed "" 1.7.0
+current=1.7.0
+say "ok: power loss in the middle of the installation -> installed 1.7.0"
+
+say "== after all that, an update still goes through"
+release 1.8.0 good
+update 1.8.0.ota installed "" 1.8.0
+
+say "all scenarios passed"

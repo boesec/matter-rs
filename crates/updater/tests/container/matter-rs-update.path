@@ -1,0 +1,12 @@
+# The test's copy of the unit that starts the update helper: when the service has put an
+# offer down, and while the helper has a journal (so that it goes on after a power loss).
+[Unit]
+Description=matter-rs update helper: watch for an offer
+
+[Path]
+PathExists=/var/lib/matter-rs/self-update/offer.ota
+PathExists=/var/lib/matter-rs-update/journal
+Unit=matter-rs-update.service
+
+[Install]
+WantedBy=paths.target

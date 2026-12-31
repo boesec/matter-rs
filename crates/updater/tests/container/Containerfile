@@ -1,0 +1,8 @@
+# A machine for the test of the update helper: Debian with systemd as its first process, so
+# that units, the package manager and a restart behave as on an installed system.
+FROM docker.io/library/debian:stable
+RUN apt-get update -qq \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+        dbus procps systemd systemd-sysv perl-base >/dev/null \
+    && rm -rf /var/lib/apt/lists/*
+CMD ["/sbin/init"]
