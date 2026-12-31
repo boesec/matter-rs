@@ -6,8 +6,8 @@
 # of the system), that polkit gives the service user the three rights in NetworkManager the rule
 # of the package names and nobody anything else, that the system bus lets the service user make
 # the calls to wpa_supplicant the policy of the package names and no others, and nobody else
-# any, and the install, upgrade, remove and purge
-# behaviour. Runs the same way in CI and locally.
+# any, that the package leaves the settings of BlueZ alone while `matter-rs bluetooth` makes them
+# and takes them back, and the install, upgrade, remove and purge behaviour. Runs the same way in CI and locally.
 #
 # Usage: packaging/deb/test-install.sh DEB [IMAGE]
 #   IMAGE defaults to debian:stable. The container engine is podman, or docker when there is no
@@ -30,9 +30,20 @@ no_enablement_link() { [ -z "$(find /etc/systemd/system -name matter-rs.service)
 step "prepare: systemd (for systemd-analyze and systemctl) in the container"
 apt-get update -qq >/dev/null
 apt-get install -y -qq --no-install-recommends systemd >/dev/null
+# The configuration of BlueZ as an administrator may have it; the package has no business there.
+bluez_conf=/etc/bluetooth/main.conf
+install -d /etc/bluetooth
+printf '[General]\n#ReverseServiceDiscovery = true\n\n[LE]\nConnectionSupervisionTimeout = 100\n' >"$bluez_conf"
+chmod 0640 "$bluez_conf"
+bluez_state() { stat -c '%n %i %a %u %g %Y' /etc/bluetooth/*; sha256sum "$bluez_conf"; }
+bluez_before="$(bluez_state)"
+bluez_untouched() { # AFTER-WHAT
+    [ "$bluez_before" = "$(bluez_state)" ] || fail "the settings of BlueZ changed: $1"
+}
 
 step "install"
 apt-get install -y -qq /pkg/matter-rs.deb
+bluez_untouched install
 matter-rs --version
 getent passwd matter-rs >/dev/null || fail "user matter-rs missing"
 getent group matter-rs >/dev/null || fail "group matter-rs missing"
@@ -53,6 +64,23 @@ for feature in role-bridge role-controller ble host-wifi ble-proxy mgmt-api adap
     thread thread-radio; do
     grep -qx "$feature" <<<"$features" || fail "the binary has no feature $feature"
 done
+
+step "matter-rs bluetooth makes the settings of BlueZ when it is run, and takes them back"
+cp -p "$bluez_conf" /tmp/main.conf
+matter-rs bluetooth show | grep -c "(not in place)" | grep -qx 2 || fail "settings are in place before the setup"
+matter-rs bluetooth setup --dry-run >/dev/null || fail "the dry run failed"
+if matter-rs bluetooth setup </dev/null >/dev/null 2>&1; then fail "changed without a yes"; fi
+if runuser -u nobody -- matter-rs bluetooth setup --yes >/dev/null 2>&1; then fail "changed by nobody"; fi
+bluez_untouched "without a yes of root"
+# No systemd runs in the container, which the command has to say.
+said="$(matter-rs bluetooth setup --yes)" || fail "the setup failed"
+grep -q "left to do: restart" <<<"$said" || fail "the setup does not say what is left to do: $said"
+matter-rs bluetooth show | grep -c "(in place, set by" | grep -qx 2 || fail "the settings are not in place"
+matter-rs bluetooth undo --yes >/dev/null || fail "the undo failed"
+cmp /tmp/main.conf "$bluez_conf" || fail "the undo did not give the file back"
+[ "$(stat -c '%a %U %G' "$bluez_conf")" = "640 root root" ] || fail "the undo changed mode or owner"
+[ "$(ls /etc/bluetooth)" = main.conf ] || fail "left over: $(ls /etc/bluetooth)"
+bluez_before="$(bluez_state)"
 
 step "the Thread radio support adds no package, unit or policy, and no agent"
 depends="$(dpkg-query -W -f='${Depends}|${Recommends}|${Pre-Depends}' matter-rs)"
@@ -645,6 +673,7 @@ old_gid="$(id -g matter-rs)"
 step "purge keeps state and configuration, removes the user"
 apt-get purge -y -qq matter-rs >/dev/null
 no_enablement_link || fail "enablement link left after purge"
+bluez_untouched purge
 [ -f "$cfg" ] || fail "configuration gone after purge"
 [ -f /var/lib/matter-rs/marker ] || fail "state gone after purge"
 if getent passwd matter-rs >/dev/null; then fail "user still exists after purge"; fi
