@@ -900,7 +900,7 @@ enum FabricsCommand {
 #[cfg(feature = "role-bridge")]
 const FABRICS_ABOUT: &str = "Show the ecosystems the bridge of the running service is paired with, and take it out of one.
 
-Every ecosystem the bridge is paired with put it into a fabric, and the number of fabrics is limited. `list` prints for each one its index, the vendor id of the ecosystem with its name where that is known for certain (Amazon, Google, Apple), the fabric id, whether it is the fabric of this service's own controller, and the label the ecosystem gave it. Apple makes two fabrics for one home: Apple Home and the keychain. No key and no code is printed; the bridge has none to show.
+Every ecosystem the bridge is paired with put it into a fabric, and the number of fabrics is limited. `list` prints for each one its index, the vendor id of the ecosystem with its name where that is known for certain (Amazon, Google, Apple, Home Assistant), the fabric id, whether it is the fabric of this service's own controller, and the label the ecosystem gave it. Apple makes two fabrics for one home: Apple Home and Apple Keychain. No key and no code is printed; the bridge has none to show.
 
 `remove` takes the bridge out of the fabric with the index the list shows, after a question that names it (`--yes` skips the question). The service checks the vendor id and the fabric id again and refuses when the index stands for another fabric by then. The ecosystem is not told: it may go on showing the devices as unreachable until the bridge is removed in its app as well. After the last ecosystem is removed the bridge is not commissioned any more and opens its commissioning window by itself. The fabric of the service's own controller is never removed.
 
