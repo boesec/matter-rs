@@ -27,6 +27,7 @@ use serde_json::Value;
 
 mod bluetooth;
 mod board;
+mod ecosystems;
 mod exposure;
 mod sharing;
 mod thread;
@@ -38,6 +39,10 @@ pub use bluetooth::{
     Lent, OpenedRadio, Over, PageAddress,
 };
 pub use board::{Board, Presence};
+pub use ecosystems::{
+    ABOUT as ECOSYSTEMS_ABOUT, Ecosystem, Ecosystems, LIST_NEEDS_TOKEN, NO_ECOSYSTEM, Paired,
+    refusal as ecosystem_refusal,
+};
 pub use exposure::{
     Bridged, Choice, ExposedPart, Exposure, MAX_TOPIC_BYTES, NewNode, NotExposed, Outcome, Outside,
     Question, Switch,
@@ -133,6 +138,7 @@ macro_rules! answers {
 }
 
 answers!(
+    Ecosystems,
     Controller,
     Nodes,
     NodeSummary,

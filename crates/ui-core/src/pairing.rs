@@ -1,4 +1,5 @@
-//! The commissioning window of the node itself, as the pairing page shows it.
+//! The commissioning window of the node itself, as the pairing page shows it, and with
+//! [`Paired`] the ecosystems it is paired with.
 //!
 //! The page asks the service every few seconds and shows what it says: the window may be
 //! opened and closed by anybody (the command line, MQTT, a controller, a commissioning that
@@ -12,7 +13,10 @@ use core::time::Duration;
 use crate::api::{Failure, Pairing, Request};
 use crate::text::Tone;
 
-pub use crate::controller::{DEFAULT_WINDOW_MINUTES, WINDOW_MINUTES};
+pub use crate::controller::{
+    DEFAULT_WINDOW_MINUTES, ECOSYSTEMS_ABOUT, Ecosystem, Ecosystems, LIST_NEEDS_TOKEN,
+    NO_ECOSYSTEM, Paired, WINDOW_MINUTES, ecosystem_refusal,
+};
 
 /// What is known about the commissioning window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +253,7 @@ impl Board {
         self.full().map(|max| {
             format!(
                 "No further ecosystem can add the bridge: all of its {max} places are taken. \
-                 Remove the bridge from one of its ecosystems first."
+                 Take the bridge out of one of the ecosystems listed below first."
             )
         })
     }
@@ -467,6 +471,7 @@ mod tests {
                 text.contains(&format!("all of its {places} places")),
                 "{text}"
             );
+            assert!(text.contains("listed below"), "{text}");
         }
         // Not known is not full: the service decides then.
         for json in [

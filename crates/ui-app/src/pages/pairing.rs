@@ -17,6 +17,7 @@ use matter_rs_ui_core::text::{Tone, yes_no};
 use serde::de::IgnoredAny;
 
 use super::controller::note;
+use super::ecosystems::{EcosystemsView, SECTION};
 use super::{FailureNote, Loaded, REFRESH, code_view, now};
 use crate::session::Session;
 
@@ -86,6 +87,8 @@ pub(crate) fn PairingPage() -> impl IntoView {
         })
     });
     let no_code = Memo::new(move |_| board.with(Board::no_code));
+    let ecosystems =
+        Memo::new(move |_| answer.with(|answer| answer.as_ref()?.as_ref().ok()?.fabric_count));
 
     view! {
         <h2>"Pairing"</h2>
@@ -133,6 +136,7 @@ pub(crate) fn PairingPage() -> impl IntoView {
                 Some(Ok(shown)) => code_view(&shown).into_any(),
             }}
         </section>
+        <EcosystemsView count=ecosystems on_change=Callback::new(move |()| load()) />
     }
 }
 
@@ -202,7 +206,22 @@ fn WindowControls(board: RwSignal<Board>, on_change: Callback<()>) -> impl IntoV
                 </button>
             </Show>
         </form>
-        {move || no_place.get().map(|text| view! { <p class="hint">{text}</p> })}
+        {move || no_place.get().map(|text| view! {
+            <p class="hint">{text}</p>
+            <div class="actions">
+                <button type="button" on:click=move |_| show_ecosystems()>
+                    "Show the ecosystems"
+                </button>
+            </div>
+        })}
+    }
+}
+
+/// Scrolls to the list of ecosystems. Not a link: what follows the `#` of the address is the
+/// page that is shown.
+fn show_ecosystems() {
+    if let Some(section) = document().get_element_by_id(SECTION) {
+        section.scroll_into_view();
     }
 }
 

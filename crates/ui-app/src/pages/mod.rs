@@ -3,6 +3,7 @@
 mod config;
 mod controller;
 mod devices;
+mod ecosystems;
 mod exposure;
 mod forms;
 mod pairing;

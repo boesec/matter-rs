@@ -74,7 +74,7 @@ The UI follows the rules of the management API (see
 | Where the service may listen | loopback addresses only | any address |
 | Loading the page | browsers on the same machine, addressed as `localhost` or by a loopback address | anyone who reaches the address; the page holds no secret |
 | Status, devices, pairing data, the state of the controller and the list of its nodes, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
-| Pairing QR code and manual code, opening and closing the commissioning window, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices, how they are shown to the outside, lending a Bluetooth radio, and everything about Thread networks and the Thread radio but their state | closed (`403 token_required`); the UI says so | after entering the token |
+| Pairing QR code and manual code, opening and closing the commissioning window, the ecosystems of the bridge, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices, how they are shown to the outside, lending a Bluetooth radio, and everything about Thread networks and the Thread radio but their state | closed (`403 token_required`); the UI says so | after entering the token |
 
 - While the token is missing or wrong, every page says so where its content would be, and
   what to do about it; the page then stops asking until a token is entered.
@@ -99,7 +99,7 @@ The UI follows the rules of the management API (see
 | Status | The node (running, commissioned, commissioning window, fabrics), every adapter with its health, and the last reload of the configuration with what it changed. Refreshed every five seconds. |
 | Devices | The bridged devices of the running configuration: id, name, kind, adapter, and whether each is reachable, one entry per configured device. A split device (`layout = "split"` and several parts) is marked as split and lists below it the devices its parts are, with their names. Refreshed every five seconds. |
 | Controller | Only in controller mode: the state of the controller, its nodes, and [what can be done with them](#the-controller-page). |
-| Pairing | Discriminator, vendor and product id, commissioning state, and [the commissioning window](#the-commissioning-window) with its buttons. "Show the pairing code" fetches the codes with the token and draws the QR code in the browser from the payload; they are gone when the page is left or "Hide" is pressed. The service logs every time they are read. A bridge that has only the verifier of its passcode knows no code; the page then says so in place of the button. |
+| Pairing | Discriminator, vendor and product id, commissioning state, and [the commissioning window](#the-commissioning-window) with its buttons, and [the ecosystems](#the-ecosystems) the bridge is paired with. "Show the pairing code" fetches the codes with the token and draws the QR code in the browser from the payload; they are gone when the page is left or "Hide" is pressed. The service logs every time they are read. A bridge that has only the verifier of its passcode knows no code; the page then says so in place of the button. |
 | Adapters | A form per adapter instance (`[adapters.<id>]`): add, change and remove adapters. |
 | Device setup | A form per bridged device (`[devices.<id>]`) with its mapping: add, change and remove devices, their parts and the keys of their mappings. |
 | Configuration | The configuration file as text, with every secret shown as `"<redacted>"`. |
@@ -123,11 +123,29 @@ window beside the button for the code:
   of its own. The page then says that the bridge's code is not accepted; opening the window here
   replaces the other one.
 - **No free place.** When the bridge is in as many ecosystems as it has places for, the button is
-  off and the page says why.
+  off and the page says why; the list of ecosystems below it is where to make room.
 - While the service does not answer or the node is not running, the state is "unknown" and
   nothing can be opened.
 
-The configuration editor:
+### The ecosystems
+
+With the management token the pairing page lists the ecosystems the bridge is paired with: the
+name where the vendor is known for certain (Amazon, Google, Apple), the vendor id, the fabric id
+and the label the ecosystem gave. In controller mode the controller's own fabric is listed too,
+marked as this service's own, without a button.
+
+- **Remove** takes the bridge out of an ecosystem, after a question that names it. The ecosystem is
+  not told: it may go on showing the devices as unreachable until the bridge is removed there as
+  well. When it is the last one the question says so: the bridge is then paired with none and opens
+  its commissioning window by itself.
+- **Apple has two entries** for one home, Apple Home and the keychain. To leave Apple, remove both.
+- **Never the wrong one.** The page sends the ids it showed in the question. When the entry is
+  another one by then, nothing is removed and the page says so.
+- `matter-rs fabrics` does the same on the command line.
+
+### The configuration editor
+
+On the configuration page:
 
 - **Validate** sends the text to the service, which loads it exactly as it would at its next
   start, and lists the loader's errors and warnings with line and column. A click on a position

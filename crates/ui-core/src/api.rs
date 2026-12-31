@@ -258,6 +258,23 @@ impl Request {
         Self::new(Method::Delete, "/pairing/window")
     }
 
+    /// `GET /pairing/fabrics`: the ecosystems the bridge is paired with.
+    #[must_use]
+    pub fn fabrics() -> Self {
+        Self::new(Method::Get, "/pairing/fabrics")
+    }
+
+    /// `DELETE /pairing/fabrics/{fabric_index}`: takes the bridge out of an ecosystem.
+    /// `fabric_id` are hexadecimal digits; [`Ecosystem::removal`] sees to that.
+    ///
+    /// [`Ecosystem::removal`]: crate::controller::Ecosystem::removal
+    pub(crate) fn remove_fabric(fabric_index: u64, vendor_id: u64, fabric_id: &str) -> Self {
+        Self::new(
+            Method::Delete,
+            &format!("/pairing/fabrics/{fabric_index}?vendor_id={vendor_id}&fabric_id={fabric_id}"),
+        )
+    }
+
     /// `POST /config/reload`.
     #[must_use]
     pub fn reload() -> Self {
@@ -1305,6 +1322,14 @@ mod tests {
         assert_eq!(
             shown(Request::close_own_window()),
             plain("DELETE /api/v1/pairing/window")
+        );
+        assert_eq!(
+            shown(Request::fabrics()),
+            plain("GET /api/v1/pairing/fabrics")
+        );
+        assert_eq!(
+            shown(Request::remove_fabric(3, 24582, "11AA")),
+            plain("DELETE /api/v1/pairing/fabrics/3?vendor_id=24582&fabric_id=11AA")
         );
         assert_eq!(
             shown(Request::close_window(7)),
