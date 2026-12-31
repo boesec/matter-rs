@@ -62,6 +62,8 @@ mod pairing_state;
 mod reload;
 mod service;
 mod signals;
+#[cfg(all(feature = "role-controller", unix))]
+mod terminal;
 #[cfg(all(feature = "thread-radio", unix))]
 mod thread_agent;
 
