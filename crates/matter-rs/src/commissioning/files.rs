@@ -73,9 +73,10 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     write_with_mode(path, text, 0o644)
 }
 
-/// Writes `text` to `path` like [`write_atomic`], as a file with `mode`.
+/// Writes `text` to `path` like [`write_atomic`], as a file with `mode`: exactly that one,
+/// whatever the umask of the writer is.
 pub(crate) fn write_with_mode(path: &Path, text: &str, mode: u32) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
@@ -91,6 +92,11 @@ pub(crate) fn write_with_mode(path: &Path, text: &str, mode: u32) -> io::Result<
         .mode(mode)
         .open(&temporary)
         .and_then(|mut file| {
+            // The umask takes bits from the mode a file is created with, and one of root's
+            // that leaves others none would keep the service from reading the request. Set
+            // on the open file, not by its name, and before the rename: nobody sees the file
+            // under its name with another mode.
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
             file.write_all(text.as_bytes())?;
             file.sync_all()
         })
@@ -717,6 +723,65 @@ pub(crate) mod tests {
 
     fn seconds(seconds: u64) -> WindowDuration {
         WindowDuration::from_seconds(seconds).unwrap()
+    }
+
+    /// The command may run as root under a strict umask, while the service that has to read
+    /// the file runs as another user: a file has the mode it was asked for, whatever the
+    /// umask says. The umask belongs to the whole process, so the test runs once more in a
+    /// process of its own, which a shell starts with the strict one.
+    #[test]
+    fn a_file_has_the_asked_mode_under_a_strict_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        const STRICT: &str = "MATTER_RS_TEST_STRICT_UMASK";
+        let name = "a_file_has_the_asked_mode_under_a_strict_umask";
+        if std::env::var_os(STRICT).is_none() {
+            let module = module_path!();
+            let module = module.split_once("::").map_or(module, |(_, path)| path);
+            let output = Command::new("sh")
+                .args(["-c", r#"umask 077; exec "$0" "$@""#])
+                .arg(std::env::current_exe().expect("the test binary"))
+                .args([&format!("{module}::{name}"), "--exact", "--nocapture"])
+                .env(STRICT, "1")
+                .output()
+                .expect("the shell starts");
+            let said = String::from_utf8_lossy(&output.stdout);
+            print!("{said}{}", String::from_utf8_lossy(&output.stderr));
+            assert!(output.status.success(), "{name} failed, see above");
+            assert!(said.contains("1 passed"), "{name} did not run");
+            return;
+        }
+
+        let scratch = Scratch::new("umask");
+        let mode = |file: &str| {
+            fs::metadata(scratch.0.join(file))
+                .expect("the file")
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        // The umask is in force: an ordinary file is closed to everybody else.
+        fs::write(scratch.0.join("plain"), "").unwrap();
+        assert_eq!(mode("plain"), 0o600);
+
+        write_request(&scratch.0, Action::Close, &Token::new()).unwrap();
+        assert_eq!(mode(REQUEST_FILE), 0o644);
+        crate::fabrics::files::write_request(
+            &scratch.0,
+            crate::fabrics::files::Request::List,
+            &Token::new(),
+        )
+        .unwrap();
+        assert_eq!(mode(crate::fabrics::files::REQUEST_FILE), 0o644);
+        // What the service answers about the fabrics stays for its own user and root.
+        super::write_with_mode(
+            &scratch.0.join(crate::fabrics::files::RESULT_FILE),
+            "{}\n",
+            0o600,
+        )
+        .unwrap();
+        assert_eq!(mode(crate::fabrics::files::RESULT_FILE), 0o600);
     }
 
     /// The process id of the running service the PID file in `scratch` names.
