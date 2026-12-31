@@ -642,7 +642,8 @@ fn fabrics_survive_restart_in_storage() {
         memory.keys()
     );
 
-    // Restart: still there. Removing it reports the events and persists the removal.
+    // Restart: still there. Removing it reports the events, opens the window, because it was
+    // the last one, and persists the removal.
     let node = start(&engine, Arc::clone(&storage));
     assert_eq!(block_on(node.fabrics()).unwrap().len(), 1);
     block_on(node.remove_fabric(FabricIndex::new(index))).unwrap();
@@ -658,7 +659,7 @@ fn fabrics_survive_restart_in_storage() {
         next_event(&*node),
         Event::CommissioningChanged(CommissioningState {
             commissioned: false,
-            window: None,
+            window: Some(Window::Basic),
         })
     );
     stop(&*node);
