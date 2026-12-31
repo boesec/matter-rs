@@ -47,7 +47,7 @@ use crate::identity::{ServiceEnvironment, node_identity};
 use crate::logging::{self, LogHandle, Output};
 #[cfg(feature = "role-bridge")]
 use crate::reload::{Reloader, Trigger};
-use crate::signals::{ReloadSignal, StopSignals, WindowSignals};
+use crate::signals::{FabricSignal, ReloadSignal, StopSignals, WindowSignals};
 use crate::{EXIT_FAILURE, error_chain};
 
 #[cfg(all(
@@ -568,10 +568,21 @@ async fn serve(config: Config, path: &Path, log: LogHandle) -> Result<(), StartE
     let window = WindowSignals::install()
         .map_err(|error| StartError::new("cannot install the signal handlers", &error))?;
 
+    // Asks for the fabrics of the node. By default it does nothing, so it only has to be
+    // installed before the PID file lets a command find the service.
+    let fabrics = FabricSignal::install()
+        .map_err(|error| StartError::new("cannot install the signal handlers", &error))?;
+
     #[cfg(feature = "role-bridge")]
     {
         if config.bridge.as_ref().is_some_and(|bridge| bridge.enabled) {
-            return serve_bridge(config, path, log, signals, reload, window).await;
+            let signals = Signals {
+                stop: signals,
+                reload,
+                window,
+                fabrics,
+            };
+            return serve_bridge(config, path, log, signals).await;
         }
         Err(StartError(String::from(
             "no role is enabled: add a `[bridge]` section to the configuration (or set \
@@ -580,11 +591,20 @@ async fn serve(config: Config, path: &Path, log: LogHandle) -> Result<(), StartE
     }
     #[cfg(not(feature = "role-bridge"))]
     {
-        let _ = (config, log, signals, reload, window);
+        let _ = (config, log, signals, reload, window, fabrics);
         Err(StartError(String::from(
             "this binary contains no role; build it with the Cargo feature `role-bridge`",
         )))
     }
+}
+
+/// The signal handlers of the service.
+#[cfg(feature = "role-bridge")]
+struct Signals {
+    stop: StopSignals,
+    reload: ReloadSignal,
+    window: WindowSignals,
+    fabrics: FabricSignal,
 }
 
 #[cfg(feature = "role-bridge")]
@@ -593,10 +613,14 @@ async fn serve_bridge(
     config: Config,
     path: &Path,
     log: LogHandle,
-    mut signals: StopSignals,
-    mut reload: ReloadSignal,
-    mut window: WindowSignals,
+    signals: Signals,
 ) -> Result<(), StartError> {
+    let Signals {
+        stop: mut signals,
+        mut reload,
+        mut window,
+        fabrics: mut fabrics_asked,
+    } = signals;
     // The management API's address is bound first: an address in use stops the start before
     // the node exists.
     #[cfg(feature = "mgmt-api")]
@@ -792,7 +816,11 @@ async fn serve_bridge(
             controller.service().report_pairing(probe);
         }
     }
-    drop(storage);
+    let fabrics = Arc::new(crate::fabrics::NodeFabrics::new(
+        storage,
+        #[cfg(feature = "role-controller")]
+        controller.as_ref().map(crate::controller::Started::service),
+    ));
     let knows_code = config.node.setup.passcode().is_some();
     let reloader = Reloader::new(adapters.supervisor.clone(), config, path, Some(log));
     #[cfg(feature = "mgmt-api")]
@@ -806,6 +834,7 @@ async fn serve_bridge(
                 host: commissioning_host,
                 end: window_end.clone(),
             },
+            Arc::clone(&fabrics),
             #[cfg(feature = "role-controller")]
             controller.as_ref().map(crate::controller::Started::service),
             #[cfg(feature = "ble-proxy")]
@@ -862,6 +891,15 @@ async fn serve_bridge(
                 .await;
                 #[cfg(not(unix))]
                 let _ = signal;
+            }
+            () = fabrics_asked.next() => {
+                #[cfg(unix)]
+                crate::fabrics::files::on_signal(
+                    &fabrics,
+                    adapters.supervisor.bridge(),
+                    &state_dir,
+                )
+                .await;
             }
             Some(request) = window_requests.recv() => {
                 request.serve(adapters.supervisor.bridge(), &window_end).await;

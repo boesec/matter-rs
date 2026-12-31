@@ -88,6 +88,8 @@ use crate::control::protocol::{
     MAX_WINDOW_MINUTES, MIN_WINDOW_MINUTES, Over, Request, WifiArgs,
 };
 
+use crate::fabrics::{CONTROLLER_FABRIC_KEY, stored_controller_fabric};
+
 mod actor;
 pub(crate) mod bridged;
 #[cfg(feature = "groups")]
@@ -1604,6 +1606,16 @@ impl ControllerService {
         });
     }
 
+    /// The controller's own fabric while it is on the node: `None` while the controller does
+    /// not run and while its fabric is missing.
+    pub(crate) fn own_fabric(&self) -> Option<ControllerFabricInfo> {
+        let health = self.shared.health();
+        match (&health.phase, &health.fabric_problem) {
+            (Phase::Running, None) => health.fabric.clone(),
+            _ => None,
+        }
+    }
+
     /// The controller in one line for the service's status: its state and, when it is not
     /// running or runs without its fabric, why.
     #[cfg(any(feature = "mgmt-api", test))]
@@ -1815,30 +1827,12 @@ impl Host {
     }
 }
 
-/// The storage key of the fabric id of the controller's fabric.
-pub(crate) const FABRIC_ID_KEY: &str = "service/controller-fabric-id";
-
 /// The fabric id of the controller's fabric: drawn at random at the first start in
 /// controller mode and kept in the state directory, so that two installations do not share
 /// one. A service that goes back to bridge mode keeps it, unused.
 fn fabric_id(storage: &dyn Storage) -> Result<u64, String> {
-    let stored = storage
-        .load(FABRIC_ID_KEY)
-        .map_err(|error| format!("the fabric id cannot be read: {error}"))?;
-    if let Some(bytes) = stored {
-        return std::str::from_utf8(&bytes)
-            .ok()
-            .filter(|text| text.len() == 16)
-            .and_then(|text| u64::from_str_radix(text, 16).ok())
-            .filter(|id| *id != 0)
-            .ok_or_else(|| {
-                // Not replaced: a new id would be another fabric, and the devices of the
-                // old one would be lost to it.
-                format!(
-                    "the stored fabric id `{FABRIC_ID_KEY}` is corrupt; restore the state \
-                     directory from a backup"
-                )
-            });
+    if let Some(id) = stored_controller_fabric(storage)? {
+        return Ok(id);
     }
     let mut bytes = [0_u8; 8];
     let id = loop {
@@ -1850,7 +1844,7 @@ fn fabric_id(storage: &dyn Storage) -> Result<u64, String> {
         }
     };
     storage
-        .store(FABRIC_ID_KEY, format!("{id:016X}").as_bytes())
+        .store(CONTROLLER_FABRIC_KEY, format!("{id:016X}").as_bytes())
         .map_err(|error| format!("the fabric id cannot be stored: {error}"))?;
     Ok(id)
 }

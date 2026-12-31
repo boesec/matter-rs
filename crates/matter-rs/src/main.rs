@@ -45,6 +45,8 @@ mod commissioning;
 mod control;
 #[cfg(feature = "role-controller")]
 mod controller;
+#[cfg(feature = "role-bridge")]
+mod fabrics;
 #[cfg(feature = "host-wifi")]
 mod host_wifi;
 mod identity;
@@ -62,7 +64,7 @@ mod pairing_state;
 mod reload;
 mod service;
 mod signals;
-#[cfg(all(feature = "role-controller", unix))]
+#[cfg(all(feature = "role-bridge", unix))]
 mod terminal;
 #[cfg(all(feature = "thread-radio", unix))]
 mod thread_agent;
@@ -167,6 +169,21 @@ enum Command {
         state_dir: Option<PathBuf>,
         #[command(subcommand)]
         command: CommissioningCommand,
+    },
+    /// Show the ecosystems the bridge of the running service is paired with, and take it out
+    /// of one (Unix); see --help.
+    #[cfg(feature = "role-bridge")]
+    #[command(long_about = FABRICS_ABOUT)]
+    Fabrics {
+        /// The state directory of the running service. Without it, the state directory of
+        /// the configuration file is used.
+        #[arg(long, global = true, value_name = "PATH")]
+        state_dir: Option<PathBuf>,
+        /// Print the answer, or the error, as one line of JSON.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: FabricsCommand,
     },
     /// Operate the controller of the running service (Cargo feature `role-controller`,
     /// Unix): find, commission, list, show, label and remove Matter devices; see --help.
@@ -815,9 +832,9 @@ fn bridge_argument(text: &str) -> Result<control::protocol::BridgedArg, String> 
 }
 
 /// Reads a fabric id as the list prints it: hexadecimal digits.
-#[cfg(feature = "role-controller")]
+#[cfg(feature = "role-bridge")]
 fn fabric_id_argument(text: &str) -> Result<u64, String> {
-    control::protocol::parse_fabric_id(text)
+    fabrics::parse_fabric_id(text)
         .ok_or_else(|| String::from("a fabric id is 1 to 16 hexadecimal digits"))
 }
 
@@ -852,6 +869,46 @@ enum NodeAdminsCommand {
         yes: bool,
     },
 }
+
+#[cfg(feature = "role-bridge")]
+#[derive(Debug, Subcommand)]
+enum FabricsCommand {
+    /// List the fabrics the bridge is in: one for each ecosystem it is paired with (Apple
+    /// makes two), and the one of its own controller.
+    List,
+    /// Take the bridge out of a fabric, after a confirmation. The fabric of its own controller
+    /// is refused.
+    Remove {
+        /// The index of the fabric, as `fabrics list` prints it.
+        #[arg(value_name = "INDEX", value_parser = clap::value_parser!(u8).range(1..=254))]
+        fabric_index: u8,
+        /// Remove only when the fabric has this vendor id. Without it, the vendor id the
+        /// service lists now is taken.
+        #[arg(long, value_name = "ID")]
+        vendor_id: Option<u16>,
+        /// Remove only when the fabric has this fabric id (hexadecimal, as the list prints
+        /// it). Without it, the fabric id the service lists now is taken.
+        #[arg(long, value_name = "HEX", value_parser = fabric_id_argument)]
+        fabric_id: Option<u64>,
+        /// Do not ask for the confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// The long help of `fabrics`.
+#[cfg(feature = "role-bridge")]
+const FABRICS_ABOUT: &str = "Show the ecosystems the bridge of the running service is paired with, and take it out of one.
+
+Every ecosystem the bridge is paired with put it into a fabric, and the number of fabrics is limited. `list` prints for each one its index, the vendor id of the ecosystem with its name where that is known for certain (Amazon, Google, Apple), the fabric id, whether it is the fabric of this service's own controller, and the label the ecosystem gave it. Apple makes two fabrics for one home: Apple Home and the keychain. No key and no code is printed; the bridge has none to show.
+
+`remove` takes the bridge out of the fabric with the index the list shows, after a question that names it (`--yes` skips the question). The service checks the vendor id and the fabric id again and refuses when the index stands for another fabric by then. The ecosystem is not told: it may go on showing the devices as unreachable until the bridge is removed in its app as well. After the last ecosystem is removed the bridge is not commissioned any more and opens its commissioning window by itself. The fabric of the service's own controller is never removed.
+
+It works in bridge and in controller mode. The command finds the service like `matter-rs commissioning` does, through matter-rs.pid in the state directory: it leaves its request in fabrics.request there, sends SIGURG, waits up to 10 seconds for fabrics.result, prints what it says and removes it. Run it as root or as the user of the service. SIGURG without a request does nothing. The management API offers the same under /api/v1/pairing/fabrics.
+
+Not available on Windows, which has no such signal.
+
+Exit codes: 0 when the service did it; 1 when it refused, nobody confirmed, no service runs on the state directory or it did not answer; 2 on wrong usage and on Windows. With --json a refusal is printed as {\"error\": {\"code\", \"message\"}} with one of the codes confirmation_missing, unknown_fabric, fabric_changed, own_fabric and fabrics_unavailable.";
 
 #[derive(Debug, Subcommand)]
 enum CommissioningCommand {
@@ -1019,6 +1076,12 @@ fn main() -> ExitCode {
             };
             commissioning_window(cli.config, state_dir, action)
         }
+        #[cfg(feature = "role-bridge")]
+        Command::Fabrics {
+            state_dir,
+            json,
+            command,
+        } => node_fabrics(cli.config, state_dir, json, &command),
         #[cfg(feature = "role-controller")]
         Command::Nodes {
             state_dir,
@@ -1594,6 +1657,49 @@ fn commissioning_window(
          service with SIGUSR1 and SIGUSR2, which only Unix has. With an MQTT adapter and \
          `commissioning_set = true` the commissioning window is opened and closed from the \
          broker instead"
+    );
+    ExitCode::from(EXIT_USAGE)
+}
+
+/// Asks the running service for its fabrics, or to leave one.
+#[cfg(all(feature = "role-bridge", unix))]
+fn node_fabrics(
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    json: bool,
+    command: &FabricsCommand,
+) -> ExitCode {
+    use fabrics::cli::Action;
+    let action = match *command {
+        FabricsCommand::List => Action::List,
+        FabricsCommand::Remove {
+            fabric_index,
+            vendor_id,
+            fabric_id,
+            yes,
+        } => Action::Remove {
+            fabric_index,
+            vendor_id,
+            fabric_id,
+            yes,
+        },
+    };
+    fabrics::cli::run(config, state_dir, json, action)
+}
+
+/// Windows has no signal to reach the service with; the subcommand is kept, so that it answers
+/// with the reason instead of as an unknown command.
+#[cfg(all(feature = "role-bridge", not(unix)))]
+fn node_fabrics(
+    _config: Option<PathBuf>,
+    _state_dir: Option<PathBuf>,
+    _json: bool,
+    _command: &FabricsCommand,
+) -> ExitCode {
+    eprintln!(
+        "error: `matter-rs fabrics` is not supported on Windows: it reaches the running service \
+         with a signal only Unix has. The management API offers the same under \
+         /api/v1/pairing/fabrics"
     );
     ExitCode::from(EXIT_USAGE)
 }

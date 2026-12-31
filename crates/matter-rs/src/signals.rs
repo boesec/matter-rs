@@ -11,6 +11,8 @@
 //!
 //! `SIGUSR1` and `SIGUSR2` (Unix) open and close the commissioning window of the node; see
 //! the `commissioning` module. Windows has no such signals either.
+//!
+//! `SIGURG` (Unix) announces a request of `matter-rs fabrics`; see the `fabrics` module.
 
 use std::io;
 
@@ -196,5 +198,57 @@ impl WindowSignals {
     #[cfg(not(unix))]
     pub(crate) async fn next(&mut self) -> WindowSignal {
         std::future::pending().await
+    }
+}
+
+/// The installed handler of the signal behind `matter-rs fabrics`: `SIGURG` says that a request
+/// about the fabrics of the node is in the state directory.
+///
+/// It is a signal that does nothing by default, on purpose: a service that does not know it, or
+/// one that finds no request, goes on as if nothing had happened. The commissioning signals do
+/// something without a request file, so a list must not travel with one of them.
+pub(crate) struct FabricSignal {
+    #[cfg(unix)]
+    urgent: tokio::signal::unix::Signal,
+}
+
+impl FabricSignal {
+    /// Installs the handler. Must be called inside the tokio runtime.
+    ///
+    /// # Errors
+    ///
+    /// The operating system's error when the handler cannot be installed.
+    #[cfg(unix)]
+    pub(crate) fn install() -> io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            urgent: signal(SignalKind::from_raw(rustix::process::Signal::URG.as_raw()))?,
+        })
+    }
+
+    /// Windows has no such signal: there is nothing to install.
+    ///
+    /// # Errors
+    ///
+    /// None on this platform.
+    #[cfg(not(unix))]
+    #[allow(clippy::unnecessary_wraps)] // The same signature as on Unix.
+    pub(crate) fn install() -> io::Result<Self> {
+        Ok(Self {})
+    }
+
+    /// Waits for the next signal. Signals that arrive while nobody waits are remembered as one.
+    #[cfg(unix)]
+    pub(crate) async fn next(&mut self) {
+        if self.urgent.recv().await.is_none() {
+            // The signal stream ended; there will be no further signal.
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Never resolves: Windows has no such signal.
+    #[cfg(not(unix))]
+    pub(crate) async fn next(&mut self) {
+        std::future::pending::<()>().await;
     }
 }

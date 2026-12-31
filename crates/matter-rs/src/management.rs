@@ -18,8 +18,9 @@ use matter_rs_bridge::{Bridge, DeviceKey, DeviceSpec, PartSpec};
 use matter_rs_config::{Config, DeviceConfig, Environment};
 use matter_rs_engine::BoxFuture;
 use matter_rs_mgmt_api::{
-    AdapterStatus, Device, DevicePart, ManagementSource, Pairing, PairingCode, ReloadFailure,
-    ReloadReport, ReloadResult, Server, Status, Unavailable, WindowRefusal,
+    AdapterStatus, Device, DevicePart, FabricConfirmation, FabricRefusal, FabricRefusalKind,
+    ManagementSource, Pairing, PairingCode, ReloadFailure, ReloadReport, ReloadResult, Server,
+    Status, Unavailable, WindowRefusal,
 };
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -27,6 +28,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::commissioning::{Action, Host, Outcome as WindowOutcome, Route, WindowEnd, max_fabrics};
 use crate::error_chain;
+use crate::fabrics::NodeFabrics;
 use crate::identity::ServiceEnvironment;
 use crate::reload::{Outcome, Reloader, Report, Trigger};
 use crate::service::StartError;
@@ -135,12 +137,14 @@ impl NodeWindow {
 }
 
 /// Serves the management API over the running node.
+#[allow(clippy::too_many_arguments)] // The parts of the service, each of which the API shows.
 pub(crate) fn start(
     server: Server,
     supervisor: Supervisor,
     reloader: Reloader,
     path: &Path,
     window: NodeWindow,
+    fabrics: Arc<NodeFabrics>,
     #[cfg(feature = "role-controller")] controller: Option<crate::controller::ControllerService>,
     #[cfg(feature = "ble-proxy")] lent: Option<crate::lent_radio::LentRadios>,
 ) -> Running {
@@ -165,6 +169,7 @@ pub(crate) fn start(
         reloader,
         path: path.to_owned(),
         window,
+        fabrics,
         #[cfg(feature = "role-controller")]
         controller,
         #[cfg(feature = "ble-proxy")]
@@ -205,6 +210,7 @@ struct ServiceSource {
     reloader: Reloader,
     path: PathBuf,
     window: NodeWindow,
+    fabrics: Arc<NodeFabrics>,
     /// The controller; `None` in bridge mode.
     #[cfg(feature = "role-controller")]
     controller: Option<crate::controller::ControllerService>,
@@ -260,7 +266,67 @@ fn built_in(_id: &matter_rs_adapter_api::AdapterId) -> bool {
     false
 }
 
+/// A fabric of the node as the management API carries it.
+fn node_fabric(entry: crate::fabrics::Entry) -> matter_rs_mgmt_api::NodeFabric {
+    matter_rs_mgmt_api::NodeFabric {
+        fabric_index: entry.fabric_index,
+        vendor_id: entry.vendor_id,
+        vendor_name: crate::fabrics::vendor_name(entry.vendor_id),
+        fabric_id: entry.fabric_id,
+        label: entry.label,
+        ours: entry.ours,
+    }
+}
+
+/// A refusal about the fabrics as the management API carries it.
+fn fabric_refusal(refusal: crate::fabrics::Refusal) -> FabricRefusal {
+    use crate::fabrics::RefusalKind;
+    FabricRefusal {
+        kind: match refusal.kind {
+            RefusalKind::NotConfirmed => FabricRefusalKind::NotConfirmed,
+            RefusalKind::Unknown => FabricRefusalKind::Unknown,
+            RefusalKind::Changed => FabricRefusalKind::Changed,
+            RefusalKind::Own => FabricRefusalKind::Own,
+            RefusalKind::Unavailable => FabricRefusalKind::Unavailable,
+        },
+        message: refusal.message,
+    }
+}
+
 impl ManagementSource for ServiceSource {
+    fn fabrics(&self) -> BoxFuture<'_, Result<Vec<matter_rs_mgmt_api::NodeFabric>, FabricRefusal>> {
+        Box::pin(async move {
+            self.fabrics
+                .list(self.supervisor.bridge())
+                .await
+                .map(|entries| entries.into_iter().map(node_fabric).collect())
+                .map_err(fabric_refusal)
+        })
+    }
+
+    fn remove_fabric(
+        &self,
+        fabric_index: u8,
+        confirmation: Option<FabricConfirmation>,
+    ) -> BoxFuture<'_, Result<matter_rs_mgmt_api::NodeFabric, FabricRefusal>> {
+        Box::pin(async move {
+            let confirmation = confirmation.map(|ids| crate::fabrics::Confirmation {
+                vendor_id: ids.vendor_id,
+                fabric_id: ids.fabric_id,
+            });
+            self.fabrics
+                .remove(
+                    self.supervisor.bridge(),
+                    fabric_index,
+                    confirmation,
+                    crate::fabrics::Route::Api,
+                )
+                .await
+                .map(node_fabric)
+                .map_err(fabric_refusal)
+        })
+    }
+
     #[cfg(feature = "ble")]
     fn bluetooth_pairing(&self) -> BoxFuture<'_, Option<matter_rs_mgmt_api::BluetoothPairing>> {
         Box::pin(async move {

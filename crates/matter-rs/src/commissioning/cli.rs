@@ -65,19 +65,13 @@ pub(crate) fn configured_state_dir(config: Option<PathBuf>) -> Result<PathBuf, S
     }
 }
 
-/// Asks the service whose PID file is in `state_dir` for `action` and waits up to `timeout`
-/// for what it did.
+/// The service whose PID file is in `state_dir`.
 ///
 /// # Errors
 ///
-/// A message for the operator when no service runs on the directory, it cannot be signalled,
-/// it does not answer in time, or the node refused.
-pub(crate) fn request(
-    state_dir: &Path,
-    action: Action,
-    timeout: Duration,
-) -> Result<Outcome, String> {
-    let service = files::running_service(state_dir).map_err(|reason| {
+/// A message for the operator when none runs on the directory or its file is not trusted.
+pub(crate) fn find_service(state_dir: &Path) -> Result<files::Service, String> {
+    files::running_service(state_dir).map_err(|reason| {
         let directory = state_dir.display();
         match reason {
             NotRunning::NoPidFile => format!(
@@ -98,7 +92,22 @@ pub(crate) fn request(
                 files::PID_FILE
             ),
         }
-    })?;
+    })
+}
+
+/// Asks the service whose PID file is in `state_dir` for `action` and waits up to `timeout`
+/// for what it did.
+///
+/// # Errors
+///
+/// A message for the operator when no service runs on the directory, it cannot be signalled,
+/// it does not answer in time, or the node refused.
+pub(crate) fn request(
+    state_dir: &Path,
+    action: Action,
+    timeout: Duration,
+) -> Result<Outcome, String> {
+    let service = find_service(state_dir)?;
 
     // The service answers every signal into the same file, plain ones included, and the
     // answer to an earlier one may be written at any moment. The token says which answer is

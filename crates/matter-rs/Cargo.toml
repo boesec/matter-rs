@@ -31,9 +31,11 @@ default = [
     "schema",
 ]
 # Roles: `role-<name>`. Each one pulls in its role crate and the role-specific parts of the
-# crates above it.
+# crates above it. `matter-rs fabrics` and the service exchange JSON (`serde_json`), which is
+# also what the command prints for scripts.
 role-bridge = [
     "dep:matter-rs-bridge",
+    "dep:serde_json",
     "matter-rs-adapter-api/role-bridge",
     "matter-rs-config/role-bridge",
 ]
@@ -50,7 +52,6 @@ role-controller = [
     "role-bridge",
     "dep:matter-rs-controller",
     "dep:matter-rs-paa",
-    "dep:serde_json",
     "matter-rs-engine-rsmatter/controller",
     "matter-rs-config/role-controller",
     "matter-rs-adapter-api/role-controller",

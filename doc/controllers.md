@@ -30,12 +30,29 @@ features or versions.
 - When all places are taken, a further ecosystem fails late in its setup: the bridge accepts its
   root certificate and answers the next step, `AddNOC`, with the status `TableFull`. What the app
   makes of that is up to the app. Remove the bridge from an ecosystem that no longer needs it to
-  free a place.
+  free a place ([below](#which-ecosystems-the-bridge-is-in)).
 - Versions before this limit took five fabrics. An update keeps the ecosystems and their
   subscriptions. After going back to such a version with more than five, it serves the five that
   joined first and leaves out the others; their records stay in the state directory, so they are
   there again after the next update. To be safe, keep a copy of the state directory from before
   an update.
+
+## Which ecosystems the bridge is in
+
+- `matter-rs fabrics list` on the machine of the bridge, the pairing page of the web UI and
+  `GET /pairing/fabrics` of the management API list them, in bridge and in controller mode. The
+  vendor id is always shown, and a name where it is known for certain: Amazon (4631), Google
+  (24582), Apple Home (4937) and Apple (keychain) (4996).
+- Apple Home has two entries, one of each of its names. To leave Apple, remove both.
+- `matter-rs fabrics remove <index>` takes the bridge out of one, after a question. It is meant for
+  an ecosystem that is gone or whose app cannot remove the bridge any more; otherwise remove the
+  bridge in the app, which then knows about it.
+- The ecosystem is not told when the bridge leaves by itself. It may go on showing the devices as
+  unreachable until the bridge is removed there as well.
+- After the last ecosystem is removed the bridge is not commissioned any more and opens its
+  commissioning window by itself.
+- In controller mode the controller's own fabric is listed as well, marked as ours. It cannot be
+  removed.
 
 ## Home Assistant (Matter Server)
 
@@ -88,7 +105,8 @@ features or versions.
   has been tested between two nodes of our own, not with Apple Home.
 - A device made of a thermostat and a humidity sensor was shown with its humidity as the main
   value, one with an additional plug as a thermostat. Both could be operated as thermostats.
-- When a pairing fails, the first fabric can stay on the bridge. Remove it before the next attempt.
+- When a pairing fails, the first fabric can stay on the bridge. Remove it before the next attempt
+  (`matter-rs fabrics list` and `remove`).
 - The log says at the level `info` what the bridge refuses and what it accepts with a remark:
   - `Command … of cluster … refused`: a command while the bridge is being added. Without such a line
     it was the app that ended the attempt.

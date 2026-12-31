@@ -51,11 +51,30 @@ pub(crate) const PID_FILE: &str = "matter-rs.pid";
 pub(crate) const REQUEST_FILE: &str = "commissioning.request";
 /// The file with the outcome of the last request by signal.
 pub(crate) const RESULT_FILE: &str = "commissioning.result";
+/// The files of requests and their answers, which mean nothing to a later run of the service.
+const EXCHANGED: [&str; 4] = [
+    REQUEST_FILE,
+    RESULT_FILE,
+    crate::fabrics::files::REQUEST_FILE,
+    crate::fabrics::files::RESULT_FILE,
+];
+
+/// Removes what is left of the request and result files in `state_dir`.
+fn clear_exchanged(state_dir: &Path) {
+    for name in EXCHANGED {
+        let _ = remove(&state_dir.join(name));
+    }
+}
 
 /// Writes `text` to `path` through a temporary file next to it. The file is readable by
 /// everybody who can enter the directory: the command may run as root while the service runs
 /// as its own user, and each has to read what the other wrote.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    write_with_mode(path, text, 0o644)
+}
+
+/// Writes `text` to `path` like [`write_atomic`], as a file with `mode`.
+pub(crate) fn write_with_mode(path: &Path, text: &str, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let mut temporary = path.as_os_str().to_owned();
@@ -69,7 +88,7 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     let written = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o644)
+        .mode(mode)
         .open(&temporary)
         .and_then(|mut file| {
             file.write_all(text.as_bytes())?;
@@ -83,7 +102,7 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// Removes a file; one that is not there is fine.
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -170,8 +189,7 @@ impl PidFile {
             )),
             _ => None,
         };
-        let _ = remove(&state_dir.join(REQUEST_FILE));
-        let _ = remove(&state_dir.join(RESULT_FILE));
+        clear_exchanged(state_dir);
         write_atomic(&state_dir.join(PID_FILE), &ProcessId::current().to_text())?;
         Ok((
             Self {
@@ -192,8 +210,7 @@ impl Drop for PidFile {
             .is_some_and(|process| process.pid == std::process::id());
         if own {
             let _ = remove(&path);
-            let _ = remove(&self.state_dir.join(REQUEST_FILE));
-            let _ = remove(&self.state_dir.join(RESULT_FILE));
+            clear_exchanged(&self.state_dir);
         }
     }
 }
@@ -440,9 +457,14 @@ impl Token {
         ))
     }
 
+    /// The token as a request and its answer carry it.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
     /// Reads a token: letters, digits and hyphens, and not the lone hyphen that stands for
     /// "none" in a result.
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let valid = !text.is_empty()
             && text.len() <= Self::MAX_LENGTH
             && text != NO_TOKEN
