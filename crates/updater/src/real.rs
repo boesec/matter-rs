@@ -230,8 +230,17 @@ impl RealSystem {
         };
         let paths = tools::listed_paths(&listed)
             .ok_or("the list of files of the package has lines that are no paths")?;
+        let mut left_out = 0_usize;
         for path in paths {
-            mirror(Path::new(path), &tree)?;
+            if mirror(Path::new(path), &tree)? == Mirrored::LeftOut {
+                left_out += 1;
+            }
+        }
+        if left_out > 0 {
+            eprintln!(
+                "the way back is built without {left_out} paths of documentation that the \
+                 package manager never installed here"
+            );
         }
 
         let Some((Some(0), status)) = Self::ask("/usr/bin/dpkg-query", &["-s", PACKAGE]) else {
@@ -387,20 +396,41 @@ fn replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     sync_parent(path)
 }
 
+/// What became of one path of the installed package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mirrored {
+    /// It is in the tree.
+    Taken,
+    /// It is not on the system and may be missing there; the way back goes without it.
+    LeftOut,
+}
+
 /// Puts one path of the installed package into the tree the way back is built from.
 /// Directories are made as directories, also where the system reaches them through a link
-/// (`/lib` on a system with a merged `/usr`); only regular files of root are copied.
-fn mirror(path: &Path, tree: &Path) -> Result<(), String> {
+/// (`/lib` on a system with a merged `/usr`); only regular files of root are copied. A path
+/// the package manager lists but never installed (see [`tools::may_be_missing`]) is left
+/// out.
+fn mirror(path: &Path, tree: &Path) -> Result<Mirrored, String> {
     let refuse = |what: &str| Err(format!("{}: {what}", path.display()));
     let Ok(relative) = path.strip_prefix("/") else {
         return refuse("not an absolute path");
     };
     if relative.as_os_str().is_empty() {
-        return Ok(());
+        return Ok(Mirrored::Taken);
     }
     let target = tree.join(relative);
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return refuse("a file of the installed package is missing");
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && path.to_str().is_some_and(tools::may_be_missing) =>
+        {
+            return Ok(Mirrored::LeftOut);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return refuse("a file of the installed package is missing");
+        }
+        Err(error) => return refuse(&error.kind().to_string()),
     };
     let is_directory = meta.is_dir()
         || (meta.file_type().is_symlink() && fs::metadata(path).is_ok_and(|meta| meta.is_dir()));
@@ -408,6 +438,7 @@ fn mirror(path: &Path, tree: &Path) -> Result<(), String> {
         let mode = fs::metadata(path).map_or(0o755, |meta| meta.mode() & 0o7777);
         return fs::create_dir_all(&target)
             .and_then(|()| fs::set_permissions(&target, Permissions::from_mode(mode)))
+            .map(|()| Mirrored::Taken)
             .map_err(|error| format!("{}: {}", path.display(), error.kind()));
     }
     if !meta.is_file() {
@@ -423,7 +454,9 @@ fn mirror(path: &Path, tree: &Path) -> Result<(), String> {
         let bytes = fs::read(path)?;
         write_new(&target, &bytes, meta.mode() & 0o7777)
     };
-    copy().map_err(|error| format!("{}: {}", path.display(), error.kind()))
+    copy()
+        .map(|()| Mirrored::Taken)
+        .map_err(|error| format!("{}: {}", path.display(), error.kind()))
 }
 
 /// The package cut out of the image, under a name nothing installs until it is kept.
@@ -605,6 +638,21 @@ impl System for RealSystem {
         let user = format!("User={}", self.layout.user);
         let group = format!("Group={}", self.layout.user);
         let limit = format!("RuntimeMaxSec={PREFLIGHT_SECONDS}");
+        // A name of its own for every start: when the helper was stopped during this check
+        // and is started again at once, the unit of the earlier start may still run, and a
+        // fixed name would be taken.
+        let name = format!(
+            "matter-rs-update-preflight-{}",
+            self.nonce().map_or_else(
+                |_| format!(
+                    "{}-{}",
+                    std::process::id(),
+                    self.started.elapsed().as_nanos()
+                ),
+                crate::text::nonce_text
+            )
+        );
+        let unit = format!("--unit={name}");
         // A unit of its own, started by systemd: the new program runs as the user of the
         // service, never as root, and the helper needs no right to become that user.
         let status = command("/usr/bin/systemd-run")
@@ -612,7 +660,7 @@ impl System for RealSystem {
                 "--quiet",
                 "--wait",
                 "--collect",
-                "--unit=matter-rs-update-preflight",
+                &unit,
                 "-p",
                 &user,
                 "-p",
@@ -642,7 +690,7 @@ impl System for RealSystem {
             Ok(status) if status.success() => Ok(()),
             Ok(status) => Err(format!(
                 "the new version does not accept the configuration ({status}); the log of \
-                 the unit matter-rs-update-preflight says why"
+                 the unit {name} says why"
             )),
             Err(error) => Err(format!("systemd-run cannot be started: {}", error.kind())),
         }
@@ -834,5 +882,55 @@ impl System for RealSystem {
 
     fn log(&mut self, line: &str) {
         eprintln!("{line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use super::{Mirrored, mirror};
+
+    #[test]
+    fn a_missing_path_of_documentation_is_left_out_and_any_other_refuses_the_way_back() {
+        let tree =
+            std::env::temp_dir().join(format!("matter-rs-updater-mirror-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tree);
+        fs::create_dir_all(&tree).expect("a directory");
+
+        // What `path-exclude` in the configuration of dpkg keeps from being installed.
+        for excluded in [
+            "/usr/share/doc/matter-rs-no-such-package",
+            "/usr/share/doc/matter-rs-no-such-package/copyright",
+            "/usr/share/man/man1/matter-rs-no-such-page.1.gz",
+            "/usr/share/locale/xx/LC_MESSAGES/matter-rs-no-such.mo",
+            "/usr/share/lintian/overrides/matter-rs-no-such-package",
+        ] {
+            assert_eq!(
+                mirror(Path::new(excluded), &tree),
+                Ok(Mirrored::LeftOut),
+                "{excluded}"
+            );
+        }
+        // Nothing of them was made in the tree.
+        assert_eq!(fs::read_dir(&tree).expect("the tree").count(), 0);
+
+        // The program, a unit, anything else: without it the way back would not be one.
+        for needed in [
+            "/usr/bin/matter-rs-no-such-program",
+            "/usr/lib/systemd/system/matter-rs-no-such.service",
+            "/usr/share/matter-rs-no-such/file",
+            "/usr/share/doc/../../bin/matter-rs-no-such-program",
+        ] {
+            let refused = mirror(Path::new(needed), &tree).expect_err(needed);
+            assert!(refused.contains("is missing"), "{refused}");
+        }
+
+        // What is there is taken: a directory as a directory.
+        assert_eq!(mirror(Path::new("/"), &tree), Ok(Mirrored::Taken));
+        assert_eq!(mirror(Path::new("/usr/share"), &tree), Ok(Mirrored::Taken));
+        assert!(tree.join("usr/share").is_dir());
+        let _ = fs::remove_dir_all(&tree);
     }
 }

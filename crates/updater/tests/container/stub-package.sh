@@ -11,6 +11,7 @@
 #   silent        runs, but gives no sign of life
 #   restarts      gives its sign of life, then ends and is started again
 #   badconfig     refuses the configuration when asked to check it
+#   slowcheck     good, but it takes 20 seconds to check the configuration
 #   slow          good, but its maintainer script takes 25 seconds
 #   brokenhelper  good, but its update helper does not work
 #
@@ -25,7 +26,10 @@ chmod 755 "$stage"
 # The unit of the service where the package has it today, /lib: on a system with a merged
 # /usr that is a link, which the way back must not take for a file of the package.
 mkdir -p "$stage/usr/bin" "$stage/usr/lib/matter-rs" "$stage/usr/lib/systemd/system" \
-    "$stage/lib/systemd/system" "$stage/DEBIAN"
+    "$stage/lib/systemd/system" "$stage/usr/share/doc/matter-rs" "$stage/DEBIAN"
+# Documentation, as the real package has it: a system that excludes it never installs it,
+# and the way back must be built without it.
+echo "matter-rs $version" >"$stage/usr/share/doc/matter-rs/README"
 
 cat >"$stage/usr/bin/matter-rs" <<SCRIPT
 #!/bin/sh
@@ -59,6 +63,7 @@ validate)
     # The new program must never be run as root, not for this check either.
     [ "$(id -u)" != 0 ] || exit 9
     [ "$kind" != badconfig ] || exit 1
+    [ "$kind" != slowcheck ] || sleep 20
     ;;
 run)
     # What the service stores: made once, and no update may touch it.

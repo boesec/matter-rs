@@ -240,6 +240,9 @@ power_loss_at() {
 # ---- the first installation ------------------------------------------------------------
 
 say "== first installation"
+# As minimal images of Debian and Ubuntu have it: the package manager installs no
+# documentation, but still lists it among the files of a package.
+in_c sh -c "echo 'path-exclude=/usr/share/doc/*' >/etc/dpkg/dpkg.cfg.d/no-documentation"
 package 1.0.0 good
 in_c dpkg --install /out/matter-rs_1.0.0_amd64.deb >/dev/null
 [ "$(in_c systemctl is-enabled matter-rs-update.path)" = disabled ] \
@@ -266,6 +269,9 @@ release 1.0.1 good
 update 1.0.1.ota installed "" 1.0.1
 current=1.0.1
 in_c test ! -e "$home/work/staged" || fail "the copy of the offer is left"
+in_c test ! -e /usr/share/doc/matter-rs/README || fail "the documentation was installed"
+in_c journalctl -u matter-rs-update.service --no-pager | grep 'way back is built without' >/dev/null \
+    || fail "the way back was not built without the excluded documentation"
 
 # ---- never installed -------------------------------------------------------------------
 
@@ -344,6 +350,33 @@ update 1.0.4.ota "rolled back" "did not stay up" "$current"
 release 1.0.9 brokenhelper
 update 1.0.9.ota "rolled back" "helper self-test failed" "$current"
 in_c /usr/lib/matter-rs/matter-rs-update --self-test >/dev/null || fail "the helper of the version before is not back"
+
+# ---- the helper stopped during the pre-flight ------------------------------------------
+
+say "== the helper stopped while the new program checks the configuration"
+preflight_units() {
+    in_c systemctl list-units --no-legend --plain 'matter-rs-update-preflight-*' | awk '{print $1}'
+}
+release 1.2.0 slowcheck
+offer 1.2.0.ota
+for _ in $(seq 1 60); do
+    [ -z "$(preflight_units)" ] || break
+    sleep 0.5
+done
+first="$(preflight_units)"
+[ -n "$first" ] || fail "the pre-flight never ran"
+in_c systemctl kill --signal=KILL matter-rs-update.service
+# The helper is started again at once, while the unit of the first check still runs.
+for _ in $(seq 1 30); do
+    [ "$(preflight_units | grep -cv "^$first\$" || true)" -ge 1 ] && break
+    sleep 0.5
+done
+preflight_units | grep "^$first\$" >/dev/null || fail "the first check ended too early for this test"
+[ "$(preflight_units | wc -l)" -ge 2 ] || fail "the second check did not start beside the first"
+wait_done
+expect installed "" 1.2.0
+current=1.2.0
+say "ok: helper killed during the pre-flight -> installed 1.2.0"
 
 # ---- a busy package manager ------------------------------------------------------------
 

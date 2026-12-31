@@ -146,6 +146,27 @@ pub fn listed_paths(output: &str) -> Option<Vec<&str>> {
         .collect()
 }
 
+/// Where a path of an installed package may be missing: the places that minimal systems
+/// keep the package manager from installing at all (`path-exclude` in the configuration of
+/// `dpkg`, as container and cloud images of Debian and Ubuntu have it). The package manager
+/// still lists such a path. Nothing there is needed to run.
+const MAY_BE_MISSING: [&str; 4] = [
+    "/usr/share/doc/",
+    "/usr/share/man/",
+    "/usr/share/locale/",
+    "/usr/share/lintian/",
+];
+
+/// Whether `path`, listed for an installed package but not on the system, may be left out
+/// of a package built from the installed files: only below the directories of
+/// documentation, manual pages, translations and lintian overrides, and only when the path
+/// does not leave them again.
+#[must_use]
+pub fn may_be_missing(path: &str) -> bool {
+    MAY_BE_MISSING.iter().any(|place| path.starts_with(place))
+        && !path.split('/').any(|part| part == ".." || part == ".")
+}
+
 /// The versions in the list of failed versions. A line that is no version is skipped; the
 /// file is the helper's own, but nothing depends on every line of it being right.
 #[must_use]
@@ -314,6 +335,33 @@ mod tests {
         );
         assert_eq!(listed_paths("/usr/../etc/shadow\n"), None);
         assert_eq!(listed_paths("usr/bin\n"), None);
+    }
+
+    #[test]
+    fn only_documentation_may_be_missing_from_an_installed_package() {
+        for path in [
+            "/usr/share/doc/matter-rs",
+            "/usr/share/doc/matter-rs/README.md",
+            "/usr/share/man/man1/matter-rs.1.gz",
+            "/usr/share/locale/de/LC_MESSAGES/matter-rs.mo",
+            "/usr/share/lintian/overrides/matter-rs",
+        ] {
+            assert!(super::may_be_missing(path), "{path}");
+        }
+        for path in [
+            "/usr/bin/matter-rs",
+            "/usr/share/doc",
+            "/usr/share/docs/matter-rs",
+            "/usr/share/matter-rs/file",
+            "/usr/share/doc/../../bin/matter-rs",
+            "/usr/share/doc/./x",
+            "usr/share/doc/matter-rs",
+            "/lib/systemd/system/matter-rs.service",
+            "/etc/matter-rs/config.toml",
+            "",
+        ] {
+            assert!(!super::may_be_missing(path), "{path}");
+        }
     }
 
     #[test]
