@@ -890,9 +890,9 @@
 //! - **Hidden from the bridge.** Everything the facade says about the node as a bridge leaves
 //!   the controller's fabric out: the fabric list and count, `commissioned`, the fabric
 //!   events, and `remove_fabric` does not know its index. A node without another fabric is
-//!   one that nobody has paired: it opens the basic window at its start. On the wire the fabric is an ordinary
-//!   one: an administrator that reads the Operational Credentials cluster without the fabric
-//!   filter sees it, and it takes one of the node's fabric slots
+//!   one that nobody has paired: it opens the basic window at its start. On the wire the
+//!   fabric is an ordinary one: an administrator that reads the Operational Credentials
+//!   cluster without the fabric filter sees it, and it takes one of the node's fabric slots
 //!   (`Capabilities::max_fabrics` is one less with the feature).
 //! - **Discovery.** The controller sends its DNS-SD queries through the node's responder and
 //!   reads what arrives on the responder's socket; it never lists the node it runs on as a
