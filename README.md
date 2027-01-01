@@ -179,7 +179,8 @@ radio of the machine, and updates of the service itself over Matter
 run as a bridge until the configuration says `mode = "controller"`, and the management API and the
 Thread radio are off until `[management]` and `[thread.radio]` are configured. Updates of the
 service itself are off until root runs `matter-rs-update enable` and the configuration says
-`[self_update] enabled = true` ([`doc/self-update.md`](doc/self-update.md)).
+`[self_update] enabled = true` ([`doc/self-update.md`](doc/self-update.md)); the state is then also
+shown over MQTT, and in the web UI of a build that has one.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
@@ -261,7 +262,7 @@ default and described in [`doc/mgmt-api.md`](doc/mgmt-api.md).
 on the management API's address: status, devices, the pairing QR code, an editor for the
 configuration file that validates, saves and reloads through the API, and forms for adapters,
 devices and mappings that are generated from the configuration schema and change the same
-files. It is off by default, never required, and described in [`doc/ui.md`](doc/ui.md). Where
+files; in a build with `self-update` also the updates of matter-rs itself. It is off by default, never required, and described in [`doc/ui.md`](doc/ui.md). Where
 the build has to be as small as possible (small boards, a small controller), leave it out: just
 do not give the feature. Measured on 2026-12-26 on x86_64 with
 `cargo build --profile release-small -p matter-rs`, without and with `--features ui`: the
@@ -311,7 +312,7 @@ the command does not see the service's configuration). In a container:
 `docker exec matter-rs matter-rs commissioning open`, or `docker kill -s USR1 matter-rs`. It is
 not available on Windows. With
 `commissioning_set = true` in an MQTT adapter table the window is also opened and closed from
-the broker, see [`doc/mqtt.md`](doc/mqtt.md#11-opening-the-commissioning-window-the-one-set-item);
+the broker, see [`doc/mqtt.md`](doc/mqtt.md#11-opening-the-commissioning-window-over-mqtt);
 that is off by default.
 
 Which ecosystems were tried with the bridge, and what each one showed, is in

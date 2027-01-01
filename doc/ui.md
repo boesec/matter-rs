@@ -74,7 +74,7 @@ The UI follows the rules of the management API (see
 | Where the service may listen | loopback addresses only | any address |
 | Loading the page | browsers on the same machine, addressed as `localhost` or by a loopback address | anyone who reaches the address; the page holds no secret |
 | Status, devices, pairing data, the state of the controller and the list of its nodes, reading and validating the configuration and the devices file, the forms | open in that browser | after entering the token |
-| Pairing QR code and manual code, opening and closing the commissioning window, the ecosystems of the bridge, saving the configuration or the devices file, reloading the service; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices, how they are shown to the outside, lending a Bluetooth radio, and everything about Thread networks and the Thread radio but their state | closed (`403 token_required`); the UI says so | after entering the token |
+| Pairing QR code and manual code, opening and closing the commissioning window, the ecosystems of the bridge, saving the configuration or the devices file, reloading the service, the updates of matter-rs itself; on the controller page looking at a node, finding, commissioning, labelling, sharing and removing devices, how they are shown to the outside, lending a Bluetooth radio, and everything about Thread networks and the Thread radio but their state | closed (`403 token_required`); the UI says so | after entering the token |
 
 - While the token is missing or wrong, every page says so where its content would be, and
   what to do about it; the page then stops asking until a token is entered.
@@ -96,13 +96,41 @@ The UI follows the rules of the management API (see
 
 | Page | Content |
 |---|---|
-| Status | The node (running, commissioned, commissioning window, fabrics), every adapter with its health, and the last reload of the configuration with what it changed. Refreshed every five seconds. |
+| Status | The node (running, commissioned, commissioning window, fabrics), every adapter with its health, and the last reload of the configuration with what it changed. Below them [the updates of matter-rs itself](#updates-of-matter-rs-itself). Refreshed every five seconds. |
 | Devices | The bridged devices of the running configuration: id, name, kind, adapter, and whether each is reachable, one entry per configured device. A split device (`layout = "split"` and several parts) is marked as split and lists below it the devices its parts are, with their names. Refreshed every five seconds. |
 | Controller | Only in controller mode: the state of the controller, its nodes, and [what can be done with them](#the-controller-page). |
 | Pairing | Discriminator, vendor and product id, commissioning state, and [the commissioning window](#the-commissioning-window) with its buttons, and [the ecosystems](#the-ecosystems) the bridge is paired with. "Show the pairing code" fetches the codes with the token and draws the QR code in the browser from the payload; they are gone when the page is left or "Hide" is pressed. The service logs every time they are read. A bridge that has only the verifier of its passcode knows no code; the page then says so in place of the button. |
 | Adapters | A form per adapter instance (`[adapters.<id>]`): add, change and remove adapters. |
 | Device setup | A form per bridged device (`[devices.<id>]`) with its mapping: add, change and remove devices, their parts and the keys of their mappings. |
 | Configuration | The configuration file as text, with every secret shown as `"<redacted>"`. |
+
+### Updates of matter-rs itself
+
+The card "Updates of matter-rs" on the status page shows what `matter-rs self-update status`
+says, and does what that command does ([self-update.md](self-update.md)). All of it needs the
+token.
+
+- **What runs, and whether updates are taken.** When they are not, the card says why and what to
+  do about it, for example to run `sudo matter-rs-update enable` on the machine. A build without
+  the Cargo feature `self-update` says that it takes no updates of itself.
+- **What is offered:** the version, since when, and by whom: the vendor of the ecosystem, the
+  label of its fabric and the number of the fabric. "Nothing is offered" is all that can be said
+  otherwise; the page never claims that matter-rs is up to date, because nobody says so.
+- **Install this update…** asks first, with the version that runs, the new one and who offers it.
+  The request names the version that was confirmed. When something else is offered by then,
+  nothing is installed, and the page says so.
+- **Allow…** lets the first update that is offered in the chosen time (5 minutes to 24 hours) be
+  installed without a further question; it asks first as well. The card shows until when, and
+  "Close the window for an installation" ends it.
+- Both are there only with `self_update.confirm = "local"`. With `"administrator"` an update is
+  confirmed in the ecosystem that offers it, which the card says.
+- **Ask for updates now** asks the ecosystems. One button ends what is going on: it drops the
+  offer or cancels the update. What the update helper has taken cannot be taken back.
+- While an update runs the card shows the step and how much of the file is here, every second.
+- **The service restarts for an update.** The card then says so, keeps what was said last and goes
+  on asking; once the service is back it shows which version runs and how the update ended, and
+  nothing of the restart is left. The pages themselves come from the service, so load the page
+  again in the browser to get those of the new version.
 
 ### The commissioning window
 

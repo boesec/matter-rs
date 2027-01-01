@@ -56,6 +56,7 @@ updates, and `matter-rs self-update status` says the same:
 | `helper-status-unreadable` | The status file of the helper is there and cannot be read |
 | `other-state-directory` | The service keeps its state somewhere else than the helper looks ([below](#where-the-image-is-handed-over)) |
 | `no-packages` | The system is not Linux |
+| `no-requestor` | The node was started without the part that takes updates; restart the service |
 
 **`matter-rs-update enable` does not restart the service.** It is a command of root about the
 helper, and the bridge may be in use at that moment; the service goes by the switch from its
@@ -149,7 +150,8 @@ as it is. Installing an older version by hand is possible, too; the helper only 
   installed when it is confirmed at this service:
   `matter-rs self-update install <version>` installs the offer that is shown, and
   `matter-rs self-update allow` opens a window (15 minutes, or `--minutes`) in which whatever
-  is offered is installed; the window closes with the first installation.
+  is offered is installed; the window closes with the first installation. The
+  [web UI](#the-web-ui) and, where it is switched on, [MQTT](#over-mqtt) confirm an offer as well.
 
 `install` asks the provider again before anything is fetched. When it offers another version
 by then, nothing is installed and the new offer is the one that is shown.
@@ -187,6 +189,60 @@ window. Only an image the update helper has taken cannot be taken back; the comm
 The command works in bridge and in controller mode, as root or as the user of the service;
 `--json` prints the answer as JSON. The [management API](mgmt-api.md#updates-of-the-service-itself)
 offers the same under `/api/v1/self-update`, with the token.
+
+## The web UI
+
+A build with the [web UI](ui.md#updates-of-matter-rs-itself) has the card "Updates of matter-rs"
+on its status page: what runs, why no updates are taken and what to do about it, who offers
+which version, the progress, how the last update ended, and everything the command line can do. An
+installation is confirmed in a question that names the version. The release packages are built
+without the web UI.
+
+## Over MQTT
+
+The state of the updates is on every broker the service is connected to, retained on
+`<name>/status/update`, as soon as `[self_update] enabled` is `true`. The
+[MQTT contract](mqtt.md#13-updates-of-matter-rs-itself) describes the payload, and the `update`
+entity Home Assistant gets with `ha_discovery = true`.
+
+An offered update can be started with its version number on `<name>/set/update`:
+
+```toml
+[self_update]
+enabled = true
+confirm = "local"
+mqtt_start = true
+```
+
+```sh
+mosquitto_pub -t matter/set/update -m 10300
+```
+
+- **`mqtt_start` is off by default.** With it, whoever may write to the topic can start the
+  update that is offered. Nobody asks again, so limit who may write there in the access rules of
+  the broker ([an example](mqtt.md#13-updates-of-matter-rs-itself)). Nothing else can be
+  installed that way: the version has to be the one an ecosystem offers at that moment, and the
+  update helper checks the signature as always.
+- **It needs `confirm = "local"`.** With `"administrator"` the node tells the ecosystems that it
+  cannot confirm anything, an offer never waits here, and a start over MQTT is refused like
+  `matter-rs self-update install`. The configuration is accepted, and its validation warns that
+  `mqtt_start` has no effect. The same warning comes when the updates are switched off and when
+  there is no `mqtt` adapter.
+- The `set` installs, and nothing more: looking for updates, `allow` and `cancel` are not there.
+
+## Who cannot use this
+
+Where an update cannot be installed, the command line, the web UI and MQTT say why, with the
+reasons of the [table above](#switching-it-on); none of them can start one there. These
+installations never take updates this way:
+
+- a build without the Cargo feature `self-update`,
+- the container image, a tarball and every other installation without the package: there is no
+  package for the helper to replace,
+- a system other than Linux, and a service that keeps its state in another directory than
+  `/var/lib/matter-rs`.
+
+A bridge that is in no ecosystem and has no controller is not offered anything.
 
 ## What an update goes through
 
@@ -315,8 +371,3 @@ loss, and a change of the key) and `packaging/deb/test-update.sh` (the package o
 a controller that offers updates, the way back and an update to its end; with
 `--on root@HOST` on a machine kept for tests instead, where the unit of the helper runs with
 every restriction).
-
-## Not there yet
-
-An installation cannot be started over MQTT: `self_update.mqtt_start` is read and checked, and
-`true` gives a warning that it has no effect yet.

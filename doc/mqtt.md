@@ -24,6 +24,7 @@ and 6 of the specification, publishes the statistics of section 7, and states `s
 | `<name>/status/commissioning/window_open` | yes | status object with a boolean | Whether a commissioning window is open |
 | `<name>/status/commissioning/fabric_count` | yes | status object with an integer | How many fabrics the node is part of |
 | `<name>/status/devices/<id>/reachable` | yes | status object with a boolean | Whether the bridged device `<id>` (the `[devices.<id>]` table) is reachable, as the bridge reports it to controllers |
+| `<name>/status/update` | yes | status object with a structure | The [updates of matter-rs itself](#13-updates-of-matter-rs-itself); only where the service is configured to take them |
 | `<name>/maintenance/stats` | yes | JSON object | The [statistics of the service](#12-the-statistics-of-the-service), every 60 seconds |
 
 In controller mode the instance has more items, one set per commissioned device; see
@@ -44,7 +45,7 @@ is lost.
 pairing code and the onboarding payload are secrets; `matter-rs pairing-info` is the one place
 they are shown. The instance publishes the commissioning *state* only.
 
-### 1.1 Opening the commissioning window: the one `set` item
+### 1.1 Opening the commissioning window over MQTT
 
 A node that is commissioned keeps its commissioning window closed; a further controller (a
 second ecosystem) can only join while one is open. With `commissioning_set = true` in the
@@ -56,8 +57,8 @@ adapter table the instance takes requests for that from the broker:
 | | | an integer from `180` to `900` | Open a commissioning window for that many seconds |
 | | | `false` or `0` | Close the commissioning window |
 
-- **Off by default.** Without `commissioning_set = true` the instance has no `set` item and
-  does not subscribe to the topic. The key is per adapter table, so with several brokers each
+- **Off by default.** Without `commissioning_set = true` the instance does not have this `set`
+  item and does not subscribe to the topic. The key is per adapter table, so with several brokers each
   one is switched on by itself. The window can also be opened without MQTT, with
   `matter-rs commissioning open` and by signal; see `matter-rs commissioning --help`.
 - **Security.** Everybody who may publish on the broker can make the node commissionable with
@@ -83,7 +84,8 @@ adapter table the instance takes requests for that from the broker:
   message on the topic is ignored with a warning; a `set` message must not be retained
   (section 3.3).
 
-The instance has no other `set` item.
+The instance itself has one other `set` item, which is off by default as well: `<name>/set/update`
+starts an [update of matter-rs itself](#13-updates-of-matter-rs-itself).
 
 ### 1.2 The statistics of the service
 
@@ -134,6 +136,110 @@ retained JSON object (section 7 of the specification). It is a plain object also
   service is gone, and `ts` how old the numbers are.
 - The sessions and subscriptions of the controllers of the node are not in it: the Matter engine
   does not count them for the service.
+
+### 1.3 Updates of matter-rs itself
+
+A service that is configured to [take updates of matter-rs over Matter](self-update.md)
+(`[self_update] enabled = true`) says on every broker what it knows about them, in bridge and in
+controller mode. Where the configuration allows it, an update that is offered can be started
+with one `set`:
+
+| Topic | Retained | Payload |
+|---|---|---|
+| `<name>/status/update` | yes | status object whose `val` is the structure below |
+| `<name>/set/update` | **no** | the number of the version to install: `10300` or `{ "val": 10300 }`, also as a string of digits. Only with `[self_update] mqtt_start = true` |
+
+> **With `mqtt_start = true`, whoever may write to `<name>/set/update` on the broker can start the
+> update that is offered**, which restarts the service. Nobody asks again. Switch it on only on a
+> broker that requires authentication, and allow writing to the topic to nobody but the clients
+> that are meant to use it. The switch holds for every `mqtt` adapter of the configuration: with
+> a second, less trusted broker, close the topic in the access rules there. What can be installed
+> that way is limited all the same: only the version an ecosystem of the node offers at that
+> moment, and only when the update helper accepts its signature.
+
+For a broker with an access list (Mosquitto), where only the user `operator` may start updates
+and the instance is called `matter`:
+
+```
+# The service, and what its devices and the discovery need besides.
+user matter-rs
+topic readwrite matter/#
+
+user operator
+topic read matter/#
+topic write matter/set/update
+
+user homeassistant
+topic read matter/#
+topic write matter/set/nodes/#
+```
+
+A rule such as `topic write matter/set/#` includes the topic.
+
+```
+matter/status/update  {"val":{
+  "enabled":true,"reason":null,"confirm":"local",
+  "installed":{"version":10200,"version_string":"1.2.0"},
+  "found":{"version":10300,"version_string":"1.3.0"},
+  "failure":null,"in_progress":null,"last":null},"ts":1798365600000,"lc":1798365600000}
+```
+
+| Member | Meaning |
+|---|---|
+| `enabled` | Whether the node takes updates of matter-rs |
+| `reason` | Why not, by its name in the [table of reasons](self-update.md#switching-it-on) (`helper-not-enabled`, ...); `null` while it takes them |
+| `confirm` | Whose confirmation an installation needs: `local` or `administrator` |
+| `installed` | What runs: `version`, the number versions are compared by, and `version_string` |
+| `found` | The offer that waits for a confirmation here: `version` and `version_string` as the provider names it (or `null`). `null` when none waits; that is **not** the same as up to date, and with `confirm = "administrator"` it is always `null`, because such an offer is installed at once |
+| `failure` | Why the last update did not succeed, as one line of at most 255 characters to show to people; or `null`. It is gone while another update runs, when that version or a newer one runs, and when a newer one is offered |
+| `in_progress` | The update that is running: `version`, `version_string`, `step` (`downloading`, `checking`, `delayed-on-apply`, `applying`, `rolling-back`) and `percent` of the download (`null` in other steps and when the size is not known); or `null` |
+| `last` | How the last update ended since the service started: `version`, `version_string`, `ended`, `end` and `reason`; or `null`. `end` is `updated`, `rolled-back`, `refused`, `failed`, `discarded`, `not-confirmed` or `cancelled`, `unknown` for anything else; `reason` is a fixed name such as `bad signature`, or `null` |
+
+Times are milliseconds since 1970. A member that has no value is `null`, never left out; ignore
+members you do not know. Who offers the update, where its file is, the words of the update helper
+and everything that belongs to the exchange with the provider are not on the broker: the command
+line, the management API and the web UI show what of it may be shown.
+
+- **Where updates are not switched on** (`enabled` is not `true`, or a build without the Cargo
+  feature `self-update`) there is no such topic, and the instance deletes what an earlier run left
+  at every connect. Where they are switched on and not possible, the topic is there and
+  `enabled` is `false` with the `reason`.
+- **While the service restarts for an update** it is away from the broker like after any stop:
+  `connected` is `0`, and the topic keeps what was said last (`in_progress` with `applying`) until
+  the new version, or the one before, is back.
+
+**The `set`** goes the same way as `matter-rs self-update install` and the management API, with
+the same refusals:
+
+- It names the version, and it is refused unless exactly that version is offered at that moment.
+  An address, a path, a file name, a version as text (`1.3.0`) or a word like `install` is no
+  version number and is refused. There is no "install whatever is newest".
+- **It needs `confirm = "local"`.** With `"administrator"`, the default, an update is confirmed in
+  the ecosystem that offers it and nowhere else, so the `set` is refused like the command; the
+  validation of the configuration warns that `mqtt_start` has no effect.
+- A **retained** message is ignored with a warning.
+- With `mqtt_start = false`, the default, the instance does not subscribe to the topic.
+- It is not echoed. What came of it is in `in_progress`, `installed` and `last`; a refusal is
+  logged at `warn` with its reason.
+
+Asking for updates now, allowing them for a while and cancelling one are not possible over MQTT.
+
+**Home Assistant.** With `ha_discovery = true` the instance announces a device of its own for
+this, `matter-rs (<name>)`, with one [`update`
+entity](https://www.home-assistant.io/integrations/update.mqtt/) named `Update`, on
+`<ha_prefix>/device/matter-rs_<name>_service/config`. It follows the [firmware entity of a
+device](#64-firmware-updates):
+
+- **The entity is unavailable while nothing is offered, running or failed.** Home Assistant has
+  only "up to date" for that, and a provider that offers nothing does not say so.
+- **The button is there only with `mqtt_start = true`, `confirm = "local"` and an offer**, and
+  installs the version that is shown: its number is in the message, which is published again when
+  another version is offered.
+- A failed update is in the summary of the entity.
+- The message is deleted when `ha_discovery` or the updates are switched off. One case is left: in
+  bridge mode, when both are switched off in the same step, the instance writes nothing below
+  `ha_prefix` and the message of before stays, with an entity that is unavailable. Delete it by
+  publishing an empty retained message on the topic.
 
 ## 2. Devices read from the broker
 
@@ -1614,8 +1720,8 @@ installed and the found version, the progress and the address of the release not
 |---|---|---|
 | Section 7, the maintenance commands (`maintenance/set/loglevel`, `maintenance/set/restart`) | not provided: the instance does not subscribe to them, so it does not log an unknown one either. `info.maintenance` says whether `maintenance/stats` is published | They let anyone on the broker restart the service or change its log level; the service is managed by systemd or a container and its log level by the configuration. |
 | Section 7, the fields of `maintenance/stats` | `heapUsed`, `heapTotal` and `eventLoopLag` are absent; `fabrics`, `endpoints`, `nodes`, `adapters` and their companions are added; a value that is not known is left out ([section 1.2](#12-the-statistics-of-the-service)) | The service has no managed heap and no event loop, for which the specification leaves the fields out. The added ones are what is worth watching in a Matter bridge. |
-| Section 8, the interface description (Home Assistant MQTT discovery) for the instance's own items | not published | The bridge's items (commissioning state, device reachability) are operational state of the bridge, not devices to control; a Home Assistant user controls the bridged devices through Matter itself. A later improvement may announce the instance. |
-| Section 3.3, `set` topics on the instance | one, `<name>/set/commissioning/window_open`, and only with `commissioning_set = true` in the adapter table; the status items have no `set` otherwise | Opening the commissioning window over MQTT is a security surface on a bus that may not be authenticated, so it is the operator's decision per broker. The other items are state of the node that nothing can set. |
+| Section 8, the interface description (Home Assistant MQTT discovery) for the instance's own items | published for `<name>/status/update` only, with `ha_discovery = true`, where the service takes updates of itself; not for the others | An update is something to act on. The bridge's other items (commissioning state, device reachability) are operational state of the bridge, not devices to control; a Home Assistant user controls the bridged devices through Matter itself. |
+| Section 3.3, `set` topics on the instance | two, each switched on by itself: `<name>/set/commissioning/window_open` with `commissioning_set = true` in the adapter table, and `<name>/set/update` with `mqtt_start = true` in `[self_update]`; the status items have no `set` otherwise | Opening the commissioning window or starting an update over MQTT is a security surface on a bus that may not be authenticated, so it is the operator's decision. The other items are state of the node that nothing can set. |
 | Sections 3.3 and 5.3, a `set` carries a value of the item's type, and a number out of range is clamped | `<name>/set/commissioning/window_open` is a boolean item that also takes a number of seconds (180 to 900) as "open for this long"; a number outside that range (other than `0` and `1`) is refused, not clamped | The duration is a parameter of the request, and a parameter level below the item would make `window_open/duration` look like an item with a status of its own. Clamping would open a window for longer than asked for, or turn a typing mistake into an open window. |
 | Section 9, CLI and environment conventions | none | matter-rs is configured by one file by design; the broker URL, credentials, instance name and payload form are keys of the adapter table, not command-line options or environment variables. |
 | Section 10, device discovery | none | The broker is named in the configuration; the sources are other adapters. |
@@ -1629,10 +1735,10 @@ installed and the found version, the progress and the address of the release not
 | Section 5.3, a number out of range in a `set` is clamped | a `set` for a node is refused when its number is outside the item's range | The value goes to a device as a command; a clamped value would do something nobody asked for. |
 | Section 3.3, a `set` is answered by the status | a `set` for a node is never echoed: the status follows only when the device reports the value | The device decides; an echo would show a value the device may have refused. |
 | Section 4, a status item is retained | `<name>/status/nodes/<node>/<endpoint>/action` is not retained | A press is something that happened, not a state (as for the buttons read from the broker). |
-| Section 8, the interface description (Home Assistant MQTT discovery) | published for the nodes of the controller only, and only with `ha_discovery = true`; off by default | A device that is paired with Home Assistant over Matter as well would show there twice. Whoever has Home Assistant on MQTT only switches it on. |
+| Section 8, the interface description (Home Assistant MQTT discovery) | published for the nodes of the controller and the [updates of the service](#13-updates-of-matter-rs-itself) only, and only with `ha_discovery = true`; off by default | A device that is paired with Home Assistant over Matter as well would show there twice. Whoever has Home Assistant on MQTT only switches it on. |
 | Section 8, units in the interface description | the items keep the units of the Matter clusters (hundredths of a degree, levels 1 to 254; mW, mV, mA and mWh for the readings of a meter); the discovery messages convert them in templates to the usual ones (W, V, A, kWh) | The same item reads the same whether a device is controlled here or mapped from another source. |
 | Section 3.3, a rejected or failed `set` is logged at `warn` with its topic and payload | for a `set` of a node (`<name>/set/nodes/...`) the warning names the topic and the reason, not the payload | The values of devices do not belong in the log an operator keeps. The raw message is in the `debug` log (see [section 4](#4-logging)). |
 | Section 3.3, every `set` topic has a status topic that answers it | the `set` topics of a group (`<name>/set/groups/<group>/...`) have no status topic | A message for a group is answered by nobody and a group has no state of its own; the state is that of each member and is published there ([section 6.3](#63-groups)). A status of the group would be a value the instance made up. |
-| Section 3.3, a `set` carries a value of the item's type and is answered by its status | `<name>/set/nodes/<node>/update` takes the number of a version, while `<name>/status/nodes/<node>/update` is a structure | The request is "install this version", and naming the version keeps an old or repeated message from installing something else. The status answers it with `in_progress`, `installed` and `last`. |
-| Section 8, availability in the interface description | the firmware entity is unavailable when it is not known whether there is an update, and does not follow the node's `reachable` | Home Assistant would show "up to date" otherwise, which nobody said. |
-| Section 8, each device of a bridging adapter is linked to the bridge's device with `via_device` | the devices of the nodes have no `via_device` | The instance announces no device of its own that they could point to. |
+| Section 3.3, a `set` carries a value of the item's type and is answered by its status | `<name>/set/nodes/<node>/update` and `<name>/set/update` take the number of a version, while `<name>/status/nodes/<node>/update` and `<name>/status/update` are structures | The request is "install this version", and naming the version keeps an old or repeated message from installing something else. The status answers it with `in_progress`, `installed` and `last`. |
+| Section 8, availability in the interface description | the firmware entity of a device and the update entity of the service are unavailable when it is not known whether there is an update, and the first does not follow the node's `reachable` | Home Assistant would show "up to date" otherwise, which nobody said. |
+| Section 8, each device of a bridging adapter is linked to the bridge's device with `via_device` | the devices of the nodes have no `via_device` | The instance has a device of its own in Home Assistant only where the service takes updates of itself ([section 1.3](#13-updates-of-matter-rs-itself)), and a `via_device` that names a device nobody announced would leave the nodes with a broken link everywhere else. |
