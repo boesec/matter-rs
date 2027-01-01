@@ -124,6 +124,14 @@ never runs the new program as root, not to check the configuration either.
    alive, or does not stay up, the helper installs the version before again and remembers the
    one that failed.
 
+An image the helper refuses is removed at once, and the service shows the reason as the end of
+that attempt. A helper that fails before it can do even that (its program is broken, or the
+system lacks what it needs to take a file safely) is started again every 30 seconds for as long
+as the image lies there, not in a tight loop; when it is the image that cannot be removed, the
+helper refuses it once and then waits for the service to take it back. The service takes an
+image back as soon as it reads the refusal, and after 10 minutes when the helper says nothing at
+all (`helper did not take the image`).
+
 Every step is written down first, so a power loss at any point ends in one of the two
 versions, installed completely: the watch starts the helper again when the machine is back.
 The configuration and the state of the service are never touched. `matter-rs-update status`
@@ -269,8 +277,16 @@ shown with its reason (`wrong version`, `wrong architecture`, `not newer`, `no w
 `failed before`, `unknown key`, `bad signature`, `digest mismatch`, `size mismatch`, ...) as
 the last attempt in `status`.
 
+A provider can have rules of its own about who agrees. matter.js, for example, offers an image to
+a node with `confirm = "local"` without its own user's agreement and lets it be downloaded, but
+says "discontinue" when the node asks whether it may be applied (`discarded by the provider`).
+There the update needs both: the agreement in the controller, and the confirmation here.
+
 After the restart the new version tells the helper that it is alive, and once the helper has
-made the update final it tells the provider that it runs the new version. When the helper went
+made the update final it tells the provider that it runs the new version. A provider that
+answers, even with a refusal because it ended the update when it saw the new version itself, is
+not told again; only one that gives no answer is, twice, a minute apart. matter-rs as the
+provider listens for that word for up to 10 minutes after it has ended the update. When the helper went
 back, `status` of the old version shows `rolled back` with the helper's reason, and that
 version is not fetched again until `matter-rs-update forget-failed` says so.
 
@@ -364,6 +380,9 @@ The owner of the releases does this, in this order. Until it is done a release s
 
 `gh workflow run release.yml --ref <branch>` is the dry run: it names no environment and
 signs with a key of its own.
+
+The interoperability scenarios ([`tests/interop`](../tests/interop/README.md#the-service-is-updated-itself))
+take an update from matter.js and from a second matter-rs, with a stand-in for the helper.
 
 Two tests run the real thing in a container with systemd, with keys made for the run:
 `crates/updater/tests/container/run.sh` (the helper against every kind of image, file and power
