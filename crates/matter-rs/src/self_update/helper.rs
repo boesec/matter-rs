@@ -184,7 +184,7 @@ impl HelperStatus {
 ///
 /// When it does not hold.
 #[cfg_attr(
-    not(test),
+    not(all(test, target_os = "linux")),
     allow(
         dead_code,
         reason = "the entry of the fuzz target, which includes this file"
@@ -307,7 +307,8 @@ pub(crate) fn read(path: &Path) -> Read {
     }
 }
 
-#[cfg(test)]
+// On Linux only, like the update helper these files are for.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{HelperStatus, Last, MAX_STATUS_LEN, Read, read, read_limited};
     use crate::self_update::tests::Scratch;

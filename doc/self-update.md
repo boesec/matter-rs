@@ -21,6 +21,10 @@ cargo build --release --features self-update
 
 Only releases signed with a release key are installed, and only newer ones.
 
+All of this is for Linux, where the packages and the update helper are. On another system a
+build with the feature reads the section and says that there are no packages for it
+(`no-packages`).
+
 ## Two switches
 
 The node takes updates only when both are on:

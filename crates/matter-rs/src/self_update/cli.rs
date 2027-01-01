@@ -284,7 +284,8 @@ fn ask(state_dir: &Path, request: &Request, timeout: Duration) -> Result<Value, 
     }
 }
 
-#[cfg(test)]
+// On Linux only, like the update helper these files are for.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use serde_json::json;
 

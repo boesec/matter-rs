@@ -187,7 +187,8 @@ pub(crate) async fn on_signal(updates: &SelfUpdates, state_dir: &Path) {
     }
 }
 
-#[cfg(test)]
+// On Linux only, like the update helper these files are for.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use serde_json::json;
 

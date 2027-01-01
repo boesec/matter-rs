@@ -75,7 +75,8 @@ pub(crate) mod image;
 pub(crate) mod cli;
 #[cfg(unix)]
 pub(crate) mod request;
-#[cfg(test)]
+// On Linux only, like the update helper the service works with.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests;
 
 use std::collections::BTreeMap;
@@ -228,7 +229,8 @@ pub(crate) enum Off {
     HelperNotEnabled,
     /// The helper cannot install here.
     HelperNotReady(Option<String>),
-    /// There are no packages for the architecture of this build.
+    /// There are no packages for the system of this build: another system than Linux, or
+    /// an architecture nothing is released for.
     NoPackages,
     /// The node that runs does not take updates, whatever was asked of its engine.
     NoRequestor,
@@ -270,9 +272,7 @@ impl Off {
             Self::HelperNotReady(None) => {
                 String::from("the update helper cannot install an update here")
             }
-            Self::NoPackages => {
-                String::from("there are no packages of matter-rs for this architecture")
-            }
+            Self::NoPackages => String::from("there are no packages of matter-rs for this system"),
             Self::NoRequestor => String::from("the node that runs takes no updates"),
         }
     }
@@ -481,6 +481,13 @@ pub(crate) enum RefusalKind {
     Unavailable,
 }
 
+#[cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "the codes are read back by the command line, which only Unix has"
+    )
+)]
 impl RefusalKind {
     const ALL: [Self; 8] = [
         Self::Off,
@@ -2050,7 +2057,7 @@ impl SelfUpdates {
     }
 
     /// Whether the node takes updates of the service.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) const fn is_on(&self) -> bool {
         matches!(self.mode, Mode::On { .. })
     }

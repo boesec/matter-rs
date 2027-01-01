@@ -184,7 +184,7 @@ impl Pending {
 ///
 /// When it does not hold.
 #[cfg_attr(
-    not(test),
+    not(all(test, target_os = "linux")),
     allow(
         dead_code,
         reason = "the entry of the fuzz target, which includes this file"
@@ -272,13 +272,13 @@ impl Spool {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
+            fs::DirBuilder::new().mode(0o700).create(&self.dir)
         }
-        builder.create(&self.dir)
+        #[cfg(not(unix))]
+        fs::DirBuilder::new().create(&self.dir)
     }
 
     /// Syncs the directory, so that a rename in it survives a power loss.
@@ -342,7 +342,7 @@ impl Spool {
     }
 
     /// Whether an image is waiting for the helper.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn is_offered(&self) -> bool {
         fs::symlink_metadata(self.path(OFFER)).is_ok()
     }
@@ -414,7 +414,8 @@ impl ImageSink for FileSink {
     }
 }
 
-#[cfg(test)]
+// On Linux only, like the update helper these files are for.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use matter_rs_engine::{EndpointId, FabricIndex, NodeId, Secret, UpdateProvider};
     use serde_json::json;

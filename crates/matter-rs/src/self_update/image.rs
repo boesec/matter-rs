@@ -38,7 +38,10 @@ const PIECE: usize = 64 * 1024;
 /// The architecture of this build as packages name it; `None` for a build there are no
 /// packages for.
 pub(crate) const fn this_architecture() -> Option<Architecture> {
-    if cfg!(target_arch = "x86_64") {
+    // The packages, and the helper that installs them, are for Linux.
+    if !cfg!(target_os = "linux") {
+        None
+    } else if cfg!(target_arch = "x86_64") {
         Some(Architecture::Amd64)
     } else if cfg!(target_arch = "aarch64") {
         Some(Architecture::Arm64)
@@ -233,7 +236,7 @@ pub(crate) fn check_reader<R: Read + Seek>(
 /// When an image passes that no key of the build signed and no key of the helper is named
 /// for.
 #[cfg_attr(
-    not(test),
+    not(all(test, target_os = "linux")),
     allow(
         dead_code,
         reason = "the entry of the fuzz target, which includes this file"
@@ -258,7 +261,8 @@ pub(crate) fn check_image_promises(bytes: &[u8], key: &matter_rs_update_image::T
     assert!(check_reader(io::Cursor::new(bytes), len, &expected).is_err());
 }
 
-#[cfg(test)]
+// On Linux only, like the update helper these files are for.
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::io::Cursor;
 
