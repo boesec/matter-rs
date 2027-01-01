@@ -27,7 +27,8 @@
 //! Everything the run needs besides its configuration comes from the context: the device
 //! definitions with their [`Mapping`] as settings, the node's identity for `info` and its
 //! commissioning state for `connected` and `status/commissioning/...`, and the control of the
-//! commissioning window for the instance's `set` item (`commissioning_set`).
+//! commissioning window for the instance's `set` item (`commissioning_set`); the updates of the
+//! service itself for `status/update`, and with `self_update.mqtt_start` for `set/update`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -36,7 +37,7 @@ use std::time::{Duration, SystemTime};
 use matter_rs_adapter_api::{
     Adapter, AdapterContext, AdapterFactory, AdapterId, BoxFuture, DeviceChange, DeviceChanges,
     DeviceDefinition as Definition, DeviceSettings, Error, Health, NodeIdentity, NodeStateWatch,
-    PartDefinition as GenericPart,
+    PartDefinition as GenericPart, ServiceUpdates,
 };
 use matter_rs_bridge::{
     Attribute, CommandEvent, Confirmation, DeviceCommand, DeviceHandle, DeviceKey, DeviceOptions,
@@ -58,6 +59,7 @@ use crate::events;
 use crate::instance;
 use crate::mapping::{self, DeviceDefinition, Mapping, ResolvedDevice};
 use crate::payload;
+use crate::service_update;
 use crate::stats::{self, Statistics};
 use crate::subscriptions::Subscriptions;
 
@@ -336,7 +338,11 @@ enum Mirror {}
 
 #[cfg(not(feature = "role-controller"))]
 impl Mirror {
-    const fn start(_ctx: &AdapterContext, _config: &Config) -> Option<Self> {
+    const fn start(
+        _ctx: &AdapterContext,
+        _config: &Config,
+        _service_updates: bool,
+    ) -> Option<Self> {
         None
     }
 
@@ -403,6 +409,8 @@ enum Route {
     Action(usize, usize),
     /// The instance's own `set` item for the node's commissioning window.
     CommissioningSet,
+    /// The instance's own `set` item for the update of the service.
+    UpdateSet,
 }
 
 /// What routes point to: devices and availability watches. An entry keeps its index from
@@ -578,6 +586,16 @@ fn wants_reachable(
         && !awaited.contains(&true)
 }
 
+/// Waits for something new about updates of the service; never returns without them.
+async fn updates_changed(updates: &mut Option<ServiceUpdates>) {
+    match updates {
+        Some(updates) => {
+            updates.changed().await;
+        }
+        None => core::future::pending().await,
+    }
+}
+
 struct Runner {
     ctx: AdapterContext,
     config: Config,
@@ -639,6 +657,10 @@ struct Runner {
     /// Whether the statistics an earlier run may have left on the broker are deleted, which
     /// an instance without statistics does once.
     statistics_deleted: bool,
+    /// The updates of the service itself; `None` when it says nothing about them.
+    updates: Option<ServiceUpdates>,
+    /// Whether the broker does not have what there is to say about them.
+    updates_due: bool,
 }
 
 impl Runner {
@@ -671,7 +693,8 @@ impl Runner {
         let (stop_network, stop) = watch::channel(false);
         let client_id = config.client_id(&instance);
         let reconnect = config.reconnect.clone();
-        let mirror = Mirror::start(&ctx, &config);
+        let updates = ctx.service_updates();
+        let mirror = Mirror::start(&ctx, &config, updates.is_some());
         let statistics = Statistics::start(config.stats_interval);
         let mut runner = Self {
             ctx,
@@ -706,11 +729,21 @@ impl Runner {
             mirror,
             statistics,
             statistics_deleted: false,
+            updates,
+            updates_due: false,
         };
         if runner.config.commissioning_set {
-            // The one `set` item of the instance itself; subscribed only when it is asked for.
+            // A `set` item of the instance itself; subscribed only when it is asked for.
             let topic: Arc<str> = Arc::from(runner.topic(commissioning::SET_TOPIC_SUFFIX));
             add_route(&mut runner.routes, &topic, Route::CommissioningSet);
+        }
+        if runner
+            .updates
+            .as_ref()
+            .is_some_and(ServiceUpdates::start_allowed)
+        {
+            let topic: Arc<str> = Arc::from(runner.topic(service_update::SET_TOPIC_SUFFIX));
+            add_route(&mut runner.routes, &topic, Route::UpdateSet);
         }
         for resolved in devices {
             // One device the engine refuses (capacity, a duplicate key, a spec it cannot
@@ -1296,6 +1329,10 @@ impl Runner {
                     self.give_up_echoes();
                 }
                 () = Mirror::changed(&mut self.mirror) => self.pump_mirror(),
+                () = updates_changed(&mut self.updates) => {
+                    self.updates_due = true;
+                    self.publish_updates();
+                }
                 () = sleep_until(mirror_deadline.unwrap_or(self.query_at)),
                     if mirror_deadline.is_some() =>
                 {
@@ -1356,7 +1393,7 @@ impl Runner {
 
     /// Publishes a retained status item of the instance in the configured form, with `lc` kept
     /// from the last publish when the value did not change.
-    fn publish_status(&mut self, topic: String, value: Json) {
+    fn publish_status(&mut self, topic: String, value: Json) -> bool {
         let now = instance::now_millis();
         let lc = match self.published.get(&topic) {
             Some((previous, lc)) if *previous == value => *lc,
@@ -1368,7 +1405,7 @@ impl Runner {
             payload::encode_plain(&value)
         };
         self.published.insert(topic.clone(), (value, lc));
-        self.publish(&topic, text, true);
+        self.publish(&topic, text, true)
     }
 
     fn publish_connected(&self) {
@@ -1403,6 +1440,51 @@ impl Runner {
         } else if !self.statistics_deleted {
             self.statistics_deleted = self.publish(&topic, String::new(), true);
         }
+    }
+
+    /// Brings what the broker has about updates of the service in line with what there is to
+    /// say. The status goes before the discovery message, which says what the button of Home
+    /// Assistant installs: nobody is to press it while the version before is shown. Whatever
+    /// the client's request queue does not take is tried again with the next network event.
+    ///
+    /// Without anything to say, what an earlier run left is deleted. The discovery message is
+    /// touched only by an instance that announces things or takes updates: one that does
+    /// neither may not be allowed to write there.
+    fn publish_updates(&mut self) {
+        if !self.updates_due || !self.connected {
+            return;
+        }
+        let status = self.topic(service_update::STATUS_TOPIC_SUFFIX);
+        let discovery = service_update::config_topic(&self.config.ha_prefix, &self.config.name);
+        let sent = match &self.updates {
+            None => {
+                // The mirror cleans up among the discovery messages where there is one.
+                let announces = self.config.ha_discovery && self.mirror.is_none();
+                self.publish(&status, String::new(), true)
+                    && (!announces || self.publish(&discovery, String::new(), true))
+            }
+            Some(updates) => {
+                // While the service starts it says nothing; what the broker has is from a
+                // moment ago and replaced in a moment.
+                let Some(state) = updates.current() else {
+                    return;
+                };
+                let document = if self.config.ha_discovery {
+                    service_update::document(
+                        &self.config.name,
+                        self.config.json_payloads,
+                        updates.start_allowed(),
+                        &state,
+                    )
+                    .to_string()
+                } else {
+                    String::new()
+                };
+                self.publish_status(status, service_update::json_of(&state))
+                    && self.publish(&discovery, document, true)
+            }
+        };
+        self.updates_due = !sent;
     }
 
     fn publish_node_state(&mut self) {
@@ -1445,6 +1527,7 @@ impl Runner {
             Event::Incoming(_) | Event::Outgoing(_) => {}
         }
         self.pump_mirror();
+        self.publish_updates();
     }
 
     fn on_connected(&mut self) {
@@ -1460,6 +1543,8 @@ impl Runner {
             self.publish_reachable(device);
         }
         self.publish_statistics();
+        self.updates_due = true;
+        self.publish_updates();
         // A clean session: the broker knows no subscription of the instance, and every
         // retained message it sends now is for every route of its topic.
         self.replay.clear();
@@ -1756,6 +1841,7 @@ impl Runner {
                 Route::CommissioningSet => {
                     self.on_commissioning_set(topic, bytes, retained).await;
                 }
+                Route::UpdateSet => self.on_update_set(topic, bytes, retained),
             }
         }
     }
@@ -1811,6 +1897,43 @@ impl Runner {
                 );
             }
         }
+    }
+
+    /// A message on the instance's `set` item for the update of the service: the version goes
+    /// to the host, which installs it if it is the one offered now. How it goes on shows in
+    /// the status.
+    fn on_update_set(&self, topic: &str, bytes: &[u8], retained: bool) {
+        let label = self.ctx.instance();
+        if retained {
+            log::warn!(
+                "{label}: ignored the retained set on {topic}; a `set` message must not be \
+                 retained, clear it with an empty retained message"
+            );
+            return;
+        }
+        let version = match service_update::version_of(bytes) {
+            Ok(version) => version,
+            Err(reason) => {
+                log::warn!("{label}: the set on {topic} was not carried out: {reason}");
+                return;
+            }
+        };
+        let Some(updates) = &self.updates else {
+            return;
+        };
+        // The answer is awaited beside the adapter, which serves everything else meanwhile.
+        let answer = updates.install(version);
+        let (label, topic) = (label.to_string(), topic.to_owned());
+        tokio::spawn(async move {
+            match answer.await {
+                Ok(()) => log::info!(
+                    "{label}: the installation of version {version} was started by {topic}"
+                ),
+                Err(refused) => {
+                    log::warn!("{label}: the set on {topic} was not carried out: {refused}");
+                }
+            }
+        });
     }
 
     /// A message on the action topic of a switch part. Only a live message with an action

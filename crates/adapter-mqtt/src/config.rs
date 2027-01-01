@@ -108,11 +108,12 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub mirror_nodes: bool,
     /// Announce the nodes that are shown on the broker to Home Assistant: one retained
-    /// discovery message per node on `<ha_prefix>/device/<id>/config`. Off by default; with
-    /// `false` the messages of an earlier run are deleted. The ids carry `name` with every
-    /// character other than letters, digits, `-` and `_` turned into `_`: two adapters on one
-    /// broker with one `ha_prefix` whose names give the same id are refused when at least one
-    /// of them has this on.
+    /// discovery message per node on `<ha_prefix>/device/<id>/config`, and one for matter-rs
+    /// itself where it takes updates of itself (`[self_update] enabled = true`). Off by
+    /// default; with `false` the messages of an earlier run are deleted. The ids carry `name`
+    /// with every character other than letters, digits, `-` and `_` turned into `_`: two
+    /// adapters on one broker with one `ha_prefix` whose names give the same id are refused
+    /// when at least one of them has this on.
     #[serde(default)]
     pub ha_discovery: bool,
     /// The discovery prefix of Home Assistant. Must not be empty, begin or end with `/`, or

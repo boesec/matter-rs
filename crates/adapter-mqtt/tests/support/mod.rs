@@ -25,6 +25,7 @@ use matter_rs_engine::{
     Attestation, AttributeId, ClusterId, EndpointId, MemoryStorage, NetworkConfig, NodeIdentity,
     ProductId, Secret, Value, VendorId,
 };
+use minijinja::{Environment, UndefinedBehavior, value::Serde};
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use tokio::io::copy_bidirectional;
 use tokio::net::TcpStream as TokioTcpStream;
@@ -700,6 +701,22 @@ impl Harness {
         .await
     }
 
+    /// Like [`start`](Self::start), in a host that tells its adapters of updates of itself.
+    pub async fn start_updating(
+        config: Config,
+        hub: Arc<matter_rs_adapter_api::ServiceUpdateHub>,
+    ) -> Self {
+        Self::start_hosted(
+            FakeEngine::new(),
+            Arc::new(MemoryStorage::new()),
+            config,
+            Vec::new(),
+            Options::default().response_timeout,
+            move |supervisor| supervisor.set_service_updates(hub),
+        )
+        .await
+    }
+
     async fn start_full(
         fake: FakeEngine,
         storage: Arc<MemoryStorage>,
@@ -943,4 +960,28 @@ impl LogCapture {
 /// A command payload: a struct of tagged fields.
 pub fn fields(fields: &[(u64, Value)]) -> Value {
     Value::Struct(fields.to_vec())
+}
+
+/// Renders `template` the way Home Assistant does for a message with this payload. There is
+/// a `value_json` only when the payload is JSON, which an empty one is not.
+pub fn render(template: &str, payload: &str) -> String {
+    let mut environment = Environment::new();
+    environment.set_undefined_behavior(UndefinedBehavior::Strict);
+    environment.add_filter("to_json", |value: minijinja::Value| {
+        serde_json::to_string(&value).expect("a value of JSON")
+    });
+    // `int` with the value for what is no number, which the filter built in does not have.
+    environment.add_filter("int", |value: minijinja::Value, default: Option<i64>| {
+        let text = value.to_string();
+        let whole = text.split('.').next().unwrap_or_default();
+        whole.parse::<i64>().ok().or(default).unwrap_or_default()
+    });
+    let value_json = serde_json::from_str::<serde_json::Value>(payload)
+        .map_or(minijinja::Value::UNDEFINED, |json| Serde(json).into());
+    environment
+        .render_str(
+            template,
+            minijinja::context! { value => payload, value_json },
+        )
+        .unwrap_or_else(|error| panic!("{error:#} for {payload:?}"))
 }

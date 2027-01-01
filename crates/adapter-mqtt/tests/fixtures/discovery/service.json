@@ -1,0 +1,38 @@
+{
+  "device": {
+    "identifiers": [
+      "matter-rs_matter_service"
+    ],
+    "name": "matter-rs (matter)",
+    "sw_version": "1.2.0"
+  },
+  "origin": {
+    "name": "matter-rs",
+    "sw_version": "VERSION",
+    "support_url": "https://github.com/boesec/matter-rs"
+  },
+  "components": {
+    "update": {
+      "platform": "update",
+      "name": "Update",
+      "device_class": "firmware",
+      "entity_category": "config",
+      "state_topic": "matter/status/update",
+      "value_template": "{% macro name(v) %}{{ v.version_string ~ ' (' ~ v.version ~ ')' if v.version_string else v.version }}{% endmacro %}{% set u = (value_json.val if value_json is defined else none) %}{% if u %}{% set r = u.in_progress %}{% set n = r or u.found or (u.last if u.failure else none) %}{% set s = {'in_progress': r is not none, 'update_percentage': r.percent if r else none, 'release_summary': u.failure if u.failure else '', 'installed_version': name(u.installed)} %}{% if n %}{% set s = dict(s, latest_version=name(n)) %}{% endif %}{{ s | to_json }}{% endif %}",
+      "availability": [
+        {
+          "topic": "matter/connected",
+          "value_template": "{{ 'online' if value | int(0) > 0 else 'offline' }}"
+        },
+        {
+          "topic": "matter/status/update",
+          "value_template": "{% set u = (value_json.val if value_json is defined else none) %}{{ 'online' if u and (u.in_progress or u.found or u.failure) else 'offline' }}"
+        }
+      ],
+      "availability_mode": "all",
+      "unique_id": "matter-rs_matter_service_update",
+      "command_topic": "matter/set/update",
+      "payload_install": "10300"
+    }
+  }
+}

@@ -17,6 +17,16 @@ pub const ADAPTER_NAME: &str = "matter-rs";
 /// adapter. Here and not in `discovery`, which only a build with the controller has: the
 /// configuration checks need it in every build.
 pub(crate) fn discovery_id(instance: &str, node: u64) -> String {
+    format!("{}_node_{node}", own_id(instance))
+}
+
+/// The id of the instance's own device in Home Assistant.
+#[cfg(feature = "role-bridge")]
+pub(crate) fn service_discovery_id(instance: &str) -> String {
+    format!("{}_service", own_id(instance))
+}
+
+fn own_id(instance: &str) -> String {
     let instance: String = instance
         .chars()
         .map(|c| {
@@ -27,7 +37,7 @@ pub(crate) fn discovery_id(instance: &str, node: u64) -> String {
             }
         })
         .collect();
-    format!("matter-rs_{instance}_node_{node}")
+    format!("matter-rs_{instance}")
 }
 
 /// Builds the retained `<name>/info` document (specification section 6); the node's Matter

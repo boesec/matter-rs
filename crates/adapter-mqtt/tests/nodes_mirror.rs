@@ -603,6 +603,8 @@ async fn what_an_earlier_run_left_is_deleted_once_the_nodes_are_loaded() {
         "matter/status/nodes/gone/1/on_off",
         "matter/status/nodes/hall/3/temperature",
         "homeassistant/device/matter-rs_matter_node_99/config",
+        // The instance's own device, of a run that told of updates of the service.
+        "homeassistant/device/matter-rs_matter_service/config",
     ];
     let foreign = [
         "matter/status/devices/lamp/reachable",

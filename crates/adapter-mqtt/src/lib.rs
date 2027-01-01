@@ -25,9 +25,12 @@
 //!   commands wait for their confirmation (`confirm_commands`).
 //! - [`events`] turns the action values of buttons and remotes into the Switch cluster events
 //!   of a `generic-switch` part, through the `events` table of its mapping.
-//! - [`commissioning`] reads the instance's one `set` item, `<name>/set/commissioning/window_open`,
+//! - [`commissioning`] reads the instance's `set` item `<name>/set/commissioning/window_open`,
 //!   which opens and closes the node's commissioning window when the configuration switches it
 //!   on (`commissioning_set`).
+//! - [`service_update`] shows the updates of the service itself on `<name>/status/update` and
+//!   to Home Assistant, and reads the version to install from `<name>/set/update`, which the
+//!   configuration switches on (`self_update.mqtt_start`).
 //! - [`availability`] reads the availability topics of sources that are no mqtt-smarthome
 //!   instances (`mapping.source_availability`, `mapping.availability`) through a payload map.
 //!
@@ -75,12 +78,16 @@ mod mirror;
 pub mod nodes;
 pub mod payload;
 #[cfg(feature = "role-bridge")]
+pub mod service_update;
+#[cfg(feature = "role-bridge")]
 mod stats;
 #[cfg(feature = "role-bridge")]
 mod subscriptions;
 #[cfg(all(feature = "tls", feature = "role-bridge"))]
 mod tls;
 pub mod transform;
+#[cfg(feature = "role-bridge")]
+mod update_text;
 #[cfg(feature = "z2m-import")]
 pub mod z2m;
 

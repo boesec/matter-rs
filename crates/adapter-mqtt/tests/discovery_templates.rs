@@ -20,34 +20,10 @@ use matter_rs_adapter_api::controlled::{
 };
 use matter_rs_adapter_mqtt::{discovery, nodes};
 use matter_rs_bridge::DeviceKind;
-use minijinja::{Environment, UndefinedBehavior, value::Serde};
 use serde_json::{Value as Json, json};
 
 use support::controlled::{Readings, device, ended, firmware, found, running, values};
-
-/// Renders `template` the way Home Assistant does for a message with this payload. There is
-/// a `value_json` only when the payload is JSON, which an empty one is not.
-fn render(template: &str, payload: &str) -> String {
-    let mut environment = Environment::new();
-    environment.set_undefined_behavior(UndefinedBehavior::Strict);
-    environment.add_filter("to_json", |value: minijinja::Value| {
-        serde_json::to_string(&value).expect("a value of JSON")
-    });
-    // `int` with the value for what is no number, which the filter built in does not have.
-    environment.add_filter("int", |value: minijinja::Value, default: Option<i64>| {
-        let text = value.to_string();
-        let whole = text.split('.').next().unwrap_or_default();
-        whole.parse::<i64>().ok().or(default).unwrap_or_default()
-    });
-    let value_json = serde_json::from_str::<Json>(payload)
-        .map_or(minijinja::Value::UNDEFINED, |json| Serde(json).into());
-    environment
-        .render_str(
-            template,
-            minijinja::context! { value => payload, value_json },
-        )
-        .unwrap_or_else(|error| panic!("{error:#} for {payload:?}"))
-}
+use support::render;
 
 /// The templates in a discovery message that read a status topic, with their keys.
 fn status_templates(json: &Json, found: &mut Vec<(String, String)>) {

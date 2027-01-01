@@ -29,7 +29,7 @@ use serde_json::Value as Json;
 use tokio::time::Instant;
 
 use crate::config::Config;
-use crate::{discovery, instance, nodes, payload};
+use crate::{discovery, instance, nodes, payload, service_update};
 
 /// How long the mirror listens for the retained messages of an earlier run after it
 /// subscribed to them. A broker sends them right behind the subscription.
@@ -97,11 +97,19 @@ pub(crate) struct Mirror {
     sweep: Sweep,
     /// Whether the `set` topics of the nodes are still to be subscribed.
     subscribe_set: bool,
+    /// The discovery topic of the instance's own device, when the instance has none: what an
+    /// earlier run left there is deleted.
+    abandoned: Option<String>,
 }
 
 impl Mirror {
     /// The mirror of an adapter whose host controls devices; `None` in a bridge.
-    pub(crate) fn start(ctx: &AdapterContext, config: &Config) -> Option<Self> {
+    /// `service_updates` says whether the host tells of updates of the service itself.
+    pub(crate) fn start(
+        ctx: &AdapterContext,
+        config: &Config,
+        service_updates: bool,
+    ) -> Option<Self> {
         let devices = ctx.controlled()?;
         let (snapshot, changes) = devices.watch();
         let mut mirror = Self {
@@ -126,6 +134,8 @@ impl Mirror {
             actions: VecDeque::new(),
             sweep: Sweep::Waiting,
             subscribe_set: false,
+            abandoned: (!service_updates)
+                .then(|| service_update::config_topic(&config.ha_prefix, &config.name)),
         };
         mirror.replace(snapshot);
         Some(mirror)
@@ -505,7 +515,9 @@ impl Mirror {
     pub(crate) fn on_message(&mut self, topic: &str, bytes: &[u8], retained: bool) -> bool {
         let Some(rest) = topic.strip_prefix(self.name.as_str()) else {
             // Not below the instance name: a discovery message, or nothing of the mirror's.
-            if discovery::own_device(&self.ha_prefix, &self.name, topic).is_none() {
+            if discovery::own_device(&self.ha_prefix, &self.name, topic).is_none()
+                && self.abandoned.as_deref() != Some(topic)
+            {
                 return false;
             }
             self.swept(topic, bytes, retained);
@@ -550,7 +562,7 @@ impl Mirror {
             return;
         }
         log::info!(
-            "{}: deleting {topic}, which is left from a node that is no longer shown there",
+            "{}: deleting {topic}, which is left from an earlier run and no longer shown",
             self.label
         );
         self.mark(topic.to_owned());
