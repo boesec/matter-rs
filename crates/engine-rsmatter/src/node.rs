@@ -671,14 +671,19 @@ fn run_node(
     // them away with their fabric while the requestor is not at work.
     #[cfg(feature = "self-update")]
     if took_updates != takes_updates && !test_requestor {
+        // Counted first: the record that is removed next is what says that there is
+        // something to count, so a node that ends in between counts it once more at its
+        // next start and loses nothing. The other way round cannot be had: the record of
+        // a node that takes updates now was written by rs-matter's requestor during the
+        // start above, and the version cannot be counted before that start.
+        im.bump_configuration_version()
+            .map_err(|e| facade_error(&e))?;
         if !takes_updates {
             index
                 .forget(rs_matter::persist::OTA_PROVIDERS_KEY)
                 .and(index.forget(rs_matter::persist::RUNNING_VERSION_KEY))
                 .map_err(Error::Storage)?;
         }
-        im.bump_configuration_version()
-            .map_err(|e| facade_error(&e))?;
     }
     // What the node is to a commissioner, now that it knows what it holds.
     #[cfg(feature = "host-wifi")]

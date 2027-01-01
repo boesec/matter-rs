@@ -420,8 +420,23 @@ fn a_node_that_takes_updates_no_more_forgets_its_providers() {
         block_on_within(updates.providers(), TIMEOUT),
         Ok(vec![provider])
     );
+    // A product that does not hold the node hears of it through the engine.
+    let heard = engine.own_updates().expect("the node takes updates");
+    assert_eq!(
+        block_on_within(heard.next_signal(), TIMEOUT),
+        Ok(matter_rs_engine::Event::UpdateProvidersChanged)
+    );
+    assert_eq!(
+        block_on_within(heard.side().providers(), TIMEOUT),
+        Ok(vec![provider])
+    );
     let before = admin.configuration_version();
     stop(&*node);
+    assert_eq!(
+        block_on_within(heard.next_signal(), TIMEOUT),
+        Err(Error::NotRunning)
+    );
+    assert!(engine.own_updates().is_none(), "no node runs");
     assert!(stored(&storage, rs_matter::persist::OTA_PROVIDERS_KEY));
     assert!(stored(&storage, rs_matter::persist::RUNNING_VERSION_KEY));
 
@@ -430,6 +445,7 @@ fn a_node_that_takes_updates_no_more_forgets_its_providers() {
     let off = taking_none();
     let node = start(&off, Arc::clone(&storage));
     assert!(node.self_update().is_none());
+    assert!(off.own_updates().is_none());
     assert!(!admin.server_list().contains(&u64::from(REQUESTOR.raw())));
     assert_eq!(admin.device_types(), [ROOT_NODE]);
     assert_eq!(admin.configuration_version(), before + 1);

@@ -1749,3 +1749,5 @@ pub use pairing::pairing_info_with_bluetooth;
 pub use pairing::{check_setup_credentials, pairing_info_for};
 #[doc(hidden)]
 pub use respond::fuzz_session_start;
+#[cfg(feature = "self-update")]
+pub use self_update::OwnUpdates;

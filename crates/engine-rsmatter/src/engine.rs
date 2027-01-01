@@ -244,6 +244,19 @@ impl RsMatterEngine {
         self
     }
 
+    /// The running node as one that takes updates; `None` when no node runs or the node
+    /// was not told to take updates. For a product whose role owns the node: see
+    /// [`OwnUpdates`](crate::OwnUpdates).
+    #[cfg(feature = "self-update")]
+    #[must_use]
+    pub fn own_updates(&self) -> Option<crate::OwnUpdates> {
+        if !self.takes_updates {
+            return None;
+        }
+        let shared = self.lock().shared.clone()?;
+        shared.is_running().then(|| crate::OwnUpdates::new(shared))
+    }
+
     /// Sets how long the node waits for a provider. For in-process tests.
     #[cfg(all(test, feature = "self-update", feature = "controller"))]
     #[must_use]

@@ -257,10 +257,21 @@ struct SharedState {
     unawaited: VecDeque<u64>,
     /// The next correlation to issue.
     next_correlation: u64,
+    /// What the node heard of providers of updates of its own software, once more and in
+    /// order, for the part of the product that takes them.
+    #[cfg(feature = "self-update")]
+    update_signals: VecDeque<Event>,
+    /// The waker of the task that pulls them.
+    #[cfg(feature = "self-update")]
+    update_waker: Option<Waker>,
     /// The event queue of the controller that runs on this node, which ends with the node.
     #[cfg(feature = "controller")]
     controller: Option<Arc<crate::controller::ControllerShared>>,
 }
+
+/// How many signals about providers wait for the product at most.
+#[cfg(feature = "self-update")]
+const UPDATE_SIGNALS: usize = 64;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -280,6 +291,10 @@ impl Shared {
                 #[cfg(feature = "groups")]
                 unawaited: VecDeque::new(),
                 next_correlation: 1,
+                #[cfg(feature = "self-update")]
+                update_signals: VecDeque::new(),
+                #[cfg(feature = "self-update")]
+                update_waker: None,
                 #[cfg(feature = "controller")]
                 controller: None,
             }),
@@ -335,10 +350,38 @@ impl Shared {
     /// Queues an event for the product side.
     pub(crate) fn push_event(&self, event: Event) {
         let mut state = lock(&self.state);
+        #[cfg(feature = "self-update")]
+        if matches!(
+            event,
+            Event::UpdateProviderAnnounced(_) | Event::UpdateProvidersChanged
+        ) {
+            // No more than a node has providers to hear of; the oldest goes first.
+            if state.update_signals.len() >= UPDATE_SIGNALS {
+                state.update_signals.pop_front();
+            }
+            state.update_signals.push_back(event.clone());
+            if let Some(waker) = state.update_waker.take() {
+                waker.wake();
+            }
+        }
         state.events.push_back(event);
         if let Some(waker) = state.product_waker.take() {
             waker.wake();
         }
+    }
+
+    /// Polls for what the node heard next of providers of updates of its own software.
+    #[cfg(feature = "self-update")]
+    pub(crate) fn poll_update_signal(&self, cx: &mut Context<'_>) -> Poll<Result<Event, Error>> {
+        let mut state = lock(&self.state);
+        if let Some(event) = state.update_signals.pop_front() {
+            return Poll::Ready(Ok(event));
+        }
+        if !state.running {
+            return Poll::Ready(Err(Error::NotRunning));
+        }
+        state.update_waker = Some(cx.waker().clone());
+        Poll::Pending
     }
 
     /// Polls for the next event; for the product side.
@@ -472,6 +515,8 @@ impl Shared {
             #[cfg(feature = "groups")]
             state.unawaited.clear();
             wakers.extend(state.product_waker.take());
+            #[cfg(feature = "self-update")]
+            wakers.extend(state.update_waker.take());
             wakers.extend(state.engine_waker.take());
             (requests, wakers)
         };

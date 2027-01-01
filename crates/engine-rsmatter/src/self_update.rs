@@ -753,6 +753,54 @@ impl Handler for Requestor<'_> {
 
 impl NonBlockingHandler for Requestor<'_> {}
 
+/// The running node of an engine as one that takes updates, for a product that does not
+/// hold the node itself: the role that owns the node hands on what it knows of, and the
+/// part of a product that takes updates is not a role. [`RsMatterEngine::own_updates`]
+/// gives it.
+///
+/// [`side`](OwnUpdates::side) is what [`Running::self_update`] of that node gives, and
+/// [`next_signal`](OwnUpdates::next_signal) repeats the two events about providers that
+/// the node also gives to whoever pulls its events. Both end with the node.
+///
+/// [`RsMatterEngine::own_updates`]: crate::RsMatterEngine::own_updates
+/// [`Running::self_update`]: matter_rs_engine::Running::self_update
+pub struct OwnUpdates {
+    handle: Handle,
+}
+
+impl OwnUpdates {
+    pub(crate) fn new(shared: Arc<Shared>) -> Self {
+        Self {
+            handle: Handle { shared },
+        }
+    }
+
+    /// The node as one that takes updates.
+    #[must_use]
+    pub fn side(&self) -> &dyn SelfUpdate {
+        &self.handle
+    }
+
+    /// Waits for the next [`Event::UpdateProviderAnnounced`] or
+    /// [`Event::UpdateProvidersChanged`] of the node. Of more than 64 that nobody took,
+    /// the oldest are dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotRunning`] once the node has stopped.
+    pub fn next_signal(&self) -> BoxFuture<'_, Result<Event, Error>> {
+        Box::pin(std::future::poll_fn(|cx| {
+            self.handle.shared.poll_update_signal(cx)
+        }))
+    }
+}
+
+impl core::fmt::Debug for OwnUpdates {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("OwnUpdates").finish_non_exhaustive()
+    }
+}
+
 /// The side of a running node that takes updates: every method queues a call for the
 /// engine thread.
 pub(crate) struct Handle {
