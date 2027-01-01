@@ -4273,6 +4273,7 @@ mod self_update {
         }
     }
 
+    #[cfg(feature = "adapter-mqtt")]
     #[test]
     fn starting_over_mqtt_warns_only_where_it_starts_nothing() {
         let adapter = "[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n";

@@ -14,13 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rumqttc::QoS;
 use serde_json::{Value, json};
 
+#[cfg(feature = "adapter-mqtt")]
 mod common;
-
-use common::broker::start_broker;
-use common::client::{Session, TestClient};
 
 /// How long a step of the service may take.
 const STEP: Duration = Duration::from_secs(120);
@@ -395,92 +392,101 @@ fn without_a_service_the_command_says_so() {
     let _ = fs::remove_dir_all(&directory);
 }
 
-/// The next message on `topic` that `wanted` takes.
-fn message(client: &TestClient, topic: &str, wanted: impl Fn(&str) -> bool) -> String {
-    let deadline = Instant::now() + STEP;
-    loop {
-        let (at, payload) = client.receive(deadline).expect("a message");
-        if at == topic && wanted(&payload) {
-            return payload;
+#[cfg(feature = "adapter-mqtt")]
+mod over_mqtt {
+    use rumqttc::QoS;
+
+    use super::common::broker::start_broker;
+    use super::common::client::{Session, TestClient};
+    use super::*;
+
+    /// The next message on `topic` that `wanted` takes.
+    fn message(client: &TestClient, topic: &str, wanted: impl Fn(&str) -> bool) -> String {
+        let deadline = Instant::now() + STEP;
+        loop {
+            let (at, payload) = client.receive(deadline).expect("a message");
+            if at == topic && wanted(&payload) {
+                return payload;
+            }
         }
     }
-}
 
-fn watcher(port: u16, name: &str) -> TestClient {
-    // What an earlier run left there.
-    let session = Session::default()
-        .retain(
-            "matter/status/update",
-            QoS::AtLeastOnce,
-            "{\"val\":\"old\"}",
-        )
-        .subscribe("matter/status/update");
-    TestClient::connect(name, port, session, STEP).expect("connect")
-}
+    fn watcher(port: u16, name: &str) -> TestClient {
+        // What an earlier run left there.
+        let session = Session::default()
+            .retain(
+                "matter/status/update",
+                QoS::AtLeastOnce,
+                "{\"val\":\"old\"}",
+            )
+            .subscribe("matter/status/update");
+        TestClient::connect(name, port, session, STEP).expect("connect")
+    }
 
-fn adapter(port: u16) -> String {
-    format!("[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:{port}\"\n")
-}
+    fn adapter(port: u16) -> String {
+        format!("[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://127.0.0.1:{port}\"\n")
+    }
 
-/// The chain from the configuration to the broker and back: what the service says of itself,
-/// and a request that the updates of the running node answer.
-#[test]
-fn the_broker_shows_the_updates_and_starts_one_only_with_the_switch() {
-    const TOPIC: &str = "matter/status/update";
-    const SET: &str = "matter/set/update";
-    let section = "enabled = true\nconfirm = \"local\"\n";
+    /// The chain from the configuration to the broker and back: what the service says of itself,
+    /// and a request that the updates of the running node answer.
+    #[test]
+    fn the_broker_shows_the_updates_and_starts_one_only_with_the_switch() {
+        const TOPIC: &str = "matter/status/update";
+        const SET: &str = "matter/set/update";
+        let section = "enabled = true\nconfirm = \"local\"\n";
 
-    let port = start_broker();
-    let client = watcher(port, "with");
-    let service = Service::start(
-        "mqtt-with",
-        &format!("{section}mqtt_start = true\n{}", adapter(port)),
-        Some(&helper(json!({}))),
-    );
-    let status: Value =
-        serde_json::from_str(&message(&client, TOPIC, |text| text.contains("installed")))
-            .expect("JSON");
-    assert_eq!(status["val"]["enabled"], true, "{status}");
-    assert_eq!(status["val"]["reason"], Value::Null);
-    assert_eq!(
-        status["val"]["installed"]["version_string"],
-        env!("CARGO_PKG_VERSION")
-    );
-    assert_eq!(status["val"]["found"], Value::Null);
-    client.publish(SET, false, "4000000000").expect("publish");
-    service.wait_for("no update with this version is offered");
-    assert!(nothing_offered(&service.state()));
-    drop(service);
+        let port = start_broker();
+        let client = watcher(port, "with");
+        let service = Service::start(
+            "mqtt-with",
+            &format!("{section}mqtt_start = true\n{}", adapter(port)),
+            Some(&helper(json!({}))),
+        );
+        let status: Value =
+            serde_json::from_str(&message(&client, TOPIC, |text| text.contains("installed")))
+                .expect("JSON");
+        assert_eq!(status["val"]["enabled"], true, "{status}");
+        assert_eq!(status["val"]["reason"], Value::Null);
+        assert_eq!(
+            status["val"]["installed"]["version_string"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(status["val"]["found"], Value::Null);
+        client.publish(SET, false, "4000000000").expect("publish");
+        service.wait_for("no update with this version is offered");
+        assert!(nothing_offered(&service.state()));
+        drop(service);
 
-    // The helper is not there: the reason is on the broker, and nothing is subscribed.
-    let port = start_broker();
-    let client = watcher(port, "without");
-    let service = Service::start(
-        "mqtt-without",
-        &format!("{section}{}commissioning_set = true\n", adapter(port)),
-        None,
-    );
-    let status: Value =
-        serde_json::from_str(&message(&client, TOPIC, |text| text.contains("installed")))
-            .expect("JSON");
-    assert_eq!(status["val"]["enabled"], false, "{status}");
-    assert_eq!(status["val"]["reason"], "helper-not-installed");
-    client.publish(SET, false, "4000000000").expect("publish");
-    client
-        .publish("matter/set/commissioning/window_open", false, "soon")
-        .expect("publish");
-    service.wait_for("matter/set/commissioning/window_open refused");
-    assert!(!service.log().contains(SET), "{}", service.log());
-    drop(service);
+        // The helper is not there: the reason is on the broker, and nothing is subscribed.
+        let port = start_broker();
+        let client = watcher(port, "without");
+        let service = Service::start(
+            "mqtt-without",
+            &format!("{section}{}commissioning_set = true\n", adapter(port)),
+            None,
+        );
+        let status: Value =
+            serde_json::from_str(&message(&client, TOPIC, |text| text.contains("installed")))
+                .expect("JSON");
+        assert_eq!(status["val"]["enabled"], false, "{status}");
+        assert_eq!(status["val"]["reason"], "helper-not-installed");
+        client.publish(SET, false, "4000000000").expect("publish");
+        client
+            .publish("matter/set/commissioning/window_open", false, "soon")
+            .expect("publish");
+        service.wait_for("matter/set/commissioning/window_open refused");
+        assert!(!service.log().contains(SET), "{}", service.log());
+        drop(service);
 
-    // Switched off: what an earlier run left is gone.
-    let port = start_broker();
-    let client = watcher(port, "off");
-    let service = Service::start(
-        "mqtt-off",
-        &format!("enabled = false\n{}", adapter(port)),
-        None,
-    );
-    message(&client, TOPIC, str::is_empty);
-    drop(service);
+        // Switched off: what an earlier run left is gone.
+        let port = start_broker();
+        let client = watcher(port, "off");
+        let service = Service::start(
+            "mqtt-off",
+            &format!("enabled = false\n{}", adapter(port)),
+            None,
+        );
+        message(&client, TOPIC, str::is_empty);
+        drop(service);
+    }
 }
