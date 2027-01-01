@@ -95,9 +95,10 @@ pub use model::{
 pub use model::{BluetoothProxySection, BluetoothSection, HostWifiBackend, WifiSection};
 pub use model::{
     BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,
-    DEFAULT_SELF_UPDATE_IMAGE_SIZE, DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,
-    ManagementSection, Mode, NetworkSection, NodeAttestationSection, NodeSection, PartSection,
-    PasscodeVerifierSection, SelfUpdateSection, StateSection, UpdateConfirmation,
+    DEFAULT_SELF_UPDATE_IMAGE_SIZE, DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat,
+    LogLevel, LogSection, ManagementSection, Mode, NetworkSection, NodeAttestationSection,
+    NodeSection, PartSection, PasscodeVerifierSection, SelfUpdateSection, StateSection,
+    UpdateConfirmation,
 };
 #[cfg(feature = "thread")]
 pub use model::{

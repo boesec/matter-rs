@@ -61,12 +61,14 @@ pub(super) fn resolve_self_update(
              of itself over MQTT",
         );
     }
-    file.and_then(|file| file.self_update.as_ref())
-        .map_or_else(SelfUpdateConfig::default, |section| SelfUpdateConfig {
+    file.and_then(|file| file.self_update.as_ref()).map_or_else(
+        SelfUpdateConfig::default,
+        |section| SelfUpdateConfig {
             enabled: section.enabled,
             confirm: section.confirm,
             mqtt_start: section.mqtt_start,
             check: section.check,
             max_image_size: u64::from(section.max_image_size) * MEGABYTE,
-        })
+        },
+    )
 }

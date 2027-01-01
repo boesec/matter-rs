@@ -44,8 +44,8 @@ pub use controller::{
 #[cfg(feature = "bluetooth")]
 pub use controller::{MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig};
 pub use management::ManagementConfig;
-pub use self_update::SelfUpdateConfig;
 use node::ResolvedNode;
+pub use self_update::SelfUpdateConfig;
 #[cfg(feature = "thread-radio")]
 pub use thread::thread_radio_from_text;
 
@@ -413,8 +413,7 @@ pub(crate) fn load_with_build(
              the controller (`mode = \"controller\"`)",
         );
     }
-    let self_update =
-        self_update::resolve_self_update(file.as_ref(), &document, build, &mut out);
+    let self_update = self_update::resolve_self_update(file.as_ref(), &document, build, &mut out);
     #[allow(unused_mut)]
     let mut report = out.into_report();
     #[cfg(feature = "role-bridge")]

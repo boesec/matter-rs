@@ -4220,7 +4220,10 @@ mod self_update {
         let config = loaded(MINIMAL).config;
         assert_eq!(config.self_update, SelfUpdateConfig::default());
         assert!(!config.self_update.enabled);
-        assert_eq!(config.self_update.confirm, UpdateConfirmation::Administrator);
+        assert_eq!(
+            config.self_update.confirm,
+            UpdateConfirmation::Administrator
+        );
         assert!(!config.self_update.mqtt_start);
         assert!(config.self_update.check);
         assert_eq!(config.self_update.max_image_size, 64_000_000);
@@ -4297,7 +4300,10 @@ mod self_update {
     /// A file that keeps the section switched off is the same file for every build.
     #[test]
     fn a_build_without_the_feature_accepts_the_section_switched_off() {
-        for text in ["[self_update]\n", "[self_update]\nenabled = false\nconfirm = \"local\"\n"] {
+        for text in [
+            "[self_update]\n",
+            "[self_update]\nenabled = false\nconfirm = \"local\"\n",
+        ] {
             let loaded = load_with_build(
                 &source(&format!("{MINIMAL}{text}")),
                 &environment(),
