@@ -55,6 +55,7 @@ jobs:
       # Bluetooth, which only the Bluetooth scenario switches on in its configuration. The
       # service scenarios in bridge mode run on the same binary.
       INTEROP_SERVICE_DUT: ${{ github.workspace }}/target/release/matter-rs
+      INTEROP_SERVICE_DUT_NEXT: ${{ github.workspace }}/target/interop-next/matter-rs
     steps:
       - uses: actions/checkout@v7
 
@@ -138,11 +139,17 @@ jobs:
           started=$(date +%s)
           cargo build --release -p matter-rs-engine-rsmatter --features controller \
             --example onoff_node --example controller_probe
-          cargo build --release -p matter-rs --features role-controller,mgmt-api,ble,ble-proxy,thread \
+          # The service as the version after this one, for the scenarios of the self-update. It is
+          # built in the same target directory, so the service itself has to come afterwards.
+          SERVICE_FEATURES=role-controller,mgmt-api,ble,ble-proxy,thread,self-update
+          tests/interop/build-next-service.sh 1.0.0 "$SERVICE_FEATURES" "$INTEROP_SERVICE_DUT_NEXT" target
+          cargo build --release -p matter-rs --features "$SERVICE_FEATURES" \
             --bin matter-rs --example registry_probe
+          cargo build --release -p matter-rs-xtask
           ended=$(date +%s)
           echo "ENGINE_BUILD_SECONDS=$((ended - started))" >> "$GITHUB_ENV"
           ls -l "$INTEROP_ENGINE_DUT" "$INTEROP_CONTROLLER_PROBE" "$INTEROP_REGISTRY_PROBE" "$INTEROP_SERVICE_DUT"
+          "$INTEROP_SERVICE_DUT" --version
           "$INTEROP_SERVICE_DUT" features
           "$INTEROP_ENGINE_DUT" --unknown-argument || true
           "$INTEROP_CONTROLLER_PROBE" --unknown-argument || true

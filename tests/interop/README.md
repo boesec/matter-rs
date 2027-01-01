@@ -38,13 +38,14 @@ uploads `logs/` as an artefact.
 | Path | Purpose |
 |---|---|
 | `conftest.py` | Fixtures: configuration, redactor, harness log, both DUTs, their chip-tools, the commissioned DUTs |
-| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the builder of firmware image files (`otaimage.py`), the stand-in for the ledger's software versions and a vendor's file server (`ledger.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own and the machine that lends its radio (`bluetooth.py`) |
-| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py`, `test_controller_subscriptions.py` and `test_controller_update.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_own_product.py` those of the service as a product of one's own, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py`, `test_service_controller_lent_radio.py`, `test_service_controller_thread.py`, `test_service_controller_groups.py` and `test_service_controller_update.py` those of the service in controller mode |
+| `build-next-service.sh` | Builds the service with another version in it, for the scenarios of the self-update |
+| `harness/` | The harness: process control with log collection (`process.py`), redaction (`redact.py`), chip-tool with its interactive session (`chiptool.py`), the lookup of bridged devices by id (`devices.py`), the engine DUT driver (`enginedut.py`), the controller probe driver (`controllerprobe.py`), the builder of firmware image files (`otaimage.py`), the stand-in for the ledger's software versions and a vendor's file server (`ledger.py`), signed images, the stand-in for the update helper and the matter.js provider of the self-update (`selfupdate.py`), the registry probe driver (`registryprobe.py`), the plan and the DUT of the scale scenario (`scale.py`), the service DUT (`servicedut.py`), the service in controller mode with its command line and its management API (`controllerservice.py`), the Mosquitto broker (plain, or with TLS and a password on a CA generated at test time) and the service with an MQTT adapter (`mqtt.py`), the shell (`shell.py`), the Python framework runner (`pythontc.py`), pins and configuration (`config.py`), manual pairing code and QR text (`pairing.py`), the Bluetooth mock on a bus of its own and the machine that lends its radio (`bluetooth.py`) |
+| `scenarios/test_*.py` | The scenarios (below); `test_engine.py` holds the engine DUT scenarios, `test_engine_restart.py` those of a node that restarts, `test_scale.py` the scenarios with several hundred bridged devices, `test_controller.py`, `test_controller_attestation.py`, `test_controller_subscriptions.py` and `test_controller_update.py` the scenarios of the engine's controller, `test_controller_registry.py` those of the controller's node registry, `test_controller_bluetooth.py` the commissioning over Bluetooth, `test_service.py`, `test_mqtt.py` and `test_mqtt_tls.py` the service scenarios, `test_service_own_product.py` those of the service as a product of one's own, `test_self_update_matterjs.py` and `test_self_update_controller.py` those of an update of the service itself, `test_groups.py` the group scenarios of the bridge, `test_second_fabric.py` those of a second fabric over an existing session, `test_service_controller.py`, `test_service_controller_admins.py`, `test_service_controller_adapters.py`, `test_service_controller_readings.py`, `test_service_controller_scale.py`, `test_service_controller_bluetooth.py`, `test_service_controller_lent_radio.py`, `test_service_controller_thread.py`, `test_service_controller_groups.py` and `test_service_controller_update.py` those of the service in controller mode |
 | `probes/` | Programs that run inside the certification image on connectedhomeip's Python controller (`second_fabric.py`) |
 | `selftest/test_*.py` | Tests of the harness itself; run without Docker |
 | `thread-radio/` | The Thread radio of the machine, end to end: one scenario of its own in a podman container with systemd, the border router agent and OpenThread's simulated radio, and optionally a Matter device of connectedhomeip on that Thread network (`thread-radio/chip-device/` builds it); not part of the pytest run, see [`thread-radio/README.md`](thread-radio/README.md) |
 | `containers/images.toml` | Every image with tag and digest; the harness pulls by digest |
-| `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json`, `device.mjs` (the matter.js light), `measuring-plug.mjs` (a matter.js plug with power and energy readings), `updatable-light.mjs` (a matter.js light that takes firmware updates) and `group-controller.mjs` (a matter.js controller that forms a group and switches it) of the matter.js image |
+| `containers/matterjs/` | `Dockerfile`, `package.json`, `package-lock.json`, `device.mjs` (the matter.js light), `measuring-plug.mjs` (a matter.js plug with power and energy readings), `updatable-light.mjs` (a matter.js light that takes firmware updates), `ota-provider.mjs` (a matter.js controller that gives a firmware update) and `group-controller.mjs` (a matter.js controller that forms a group and switches it) of the matter.js image |
 | `pics/` | Hand-written PICS files, one per DUT (`matterjs-onoff.pics`, `engine-onoff-node.pics`, `service-bridge-groups.pics`) |
 | `requirements.txt`, `pyproject.toml` | Pinned Python tools; pytest and ruff configuration |
 | `logs/` | Collected logs of the last run (git-ignored) |
@@ -677,6 +678,54 @@ Assistant's discovery on. The device is the matter.js light that takes updates, 
 | `test_an_update_of_the_ledger_is_downloaded_and_installed_on_request` | the next version is entered in the stand-in; `POST /controller/updates/check` finds it with its size and release notes, and the file was not fetched; `POST /controller/nodes/{node}/update` with another version is `409 update_not_found`, with the version found `202`; the update is followed with `GET` to `updated`, the file was fetched exactly once, the device runs version 3 and the service's folder of copies is empty |
 | `test_an_update_is_installed_over_mqtt_only_as_the_version_that_was_found` | a request for version 4 is retained while the service is stopped, and a file of version 4 is put into the folder: the service finds it after its start, ignores the retained request with a warning and announces the version on the broker, without the name of the file; other versions, a structure with an address, a word, and a request while the node's `set` is off are refused with a warning, and the device hears nothing; what the announced button of Home Assistant sends (`payload_install`) installs version 4, the broker shows how it ended, and the button is gone |
 
+### The service is updated itself
+
+The service takes an update of itself from a provider
+([`doc/self-update.md`](../../doc/self-update.md)). Two files of scenarios; both build what
+they need unless it is named (see [Configuration](#configuration)):
+
+- the service with the feature `self-update`,
+- the same source as version 1.0.0 (`build-next-service.sh`), because a service tells its
+  provider that it is updated only when it runs the version it was given,
+- a signing key of the run and images signed with it, made with `cargo xtask` in a temporary
+  directory. `RELEASE_KEYS` in the source is not touched, and no build is told to trust the
+  key: a build without release keys leaves the signatures to the update helper and takes an
+  image when the helper lists the key it is signed with.
+
+The helper is a stand-in (`harness/selfupdate.py`): it writes the status file the service reads
+(`MATTER_RS_UPDATE_STATUS`) and takes the image, and installs nothing. The real one is tested in
+`crates/updater/tests/container/run.sh` and, with the packages and a matter-rs as the provider,
+in `packaging/deb/test-update.sh`.
+
+`scenarios/test_self_update_matterjs.py`: a matter.js controller commissions the service in
+bridge mode and is the provider (`containers/matterjs/ota-provider.mjs`, which takes its steps
+on standard input; it never asks the public ledger). Ports 5596 to 5599, discriminators `0x0E1`
+and `0x1E2`, logs in `logs/self-update-administrator/` and `logs/self-update-local/`.
+
+| Test | What it proves |
+|---|---|
+| `test_nothing_is_offered_without_the_agreement_of_the_administrator` | the root endpoint lists the requestor cluster; the node asks when the provider announces itself and says that it cannot ask for a consent; matter.js, whose user agreed to nothing, answers `NotAvailable`, and nothing is fetched; the same when matter.js has made itself the default provider and `self-update check` asks it |
+| `test_an_image_signed_with_an_unknown_key_is_never_handed_over` | with the agreement the image is downloaded and refused as `unknown key`; it never lies where the helper takes images, and matter.js is not asked whether it may be applied |
+| `test_an_image_that_is_not_newer_is_never_handed_over` | an offer of the version that runs, which the scenario makes matter.js send, is not downloaded; a good image in a file that claims a newer version is refused as `wrong version` after the download |
+| `test_an_agreed_image_is_handed_over_unchanged_and_the_end_is_reported` | the image the helper takes is the file matter.js has, byte for byte; the service of the next version gives its sign of life; matter.js gets `NotifyUpdateApplied` only after the helper made the update final, has seen the node querying, downloading, applying and idle, and offers nothing to the new version |
+| `test_an_offer_waits_for_the_operator_and_matterjs_wants_its_own_agreement_too` | with `confirm = "local"` the offer waits, `self-update install` of another version is refused, and with the version offered the image is downloaded; matter.js then answers `Discontinue`, because its own user did not agree, and nothing is handed over |
+| `test_with_both_agreements_the_image_is_handed_over_and_the_way_back_is_reported` | with both agreements the image is handed over; when the helper goes back to the old version, matter.js sees the node idle and is not told that anything was applied; the version is not downloaded again |
+| `test_switched_off_the_node_shows_no_requestor` | started without `[self_update]`, the node lists no requestor cluster |
+
+A limit of matter.js 0.18.0 that the fifth test holds on to: its provider offers an image to a
+node that asks its own operator, and lets it be downloaded, without the agreement of its own
+user, but it lets nobody apply it without that. So with `confirm = "local"` an update from
+matter.js needs both agreements. It also offers only what is newer, so the offer of a version
+that is not comes from an override in the script.
+
+`scenarios/test_self_update_controller.py`: the service in controller mode is the provider of a
+second one (ports 5600 and 5601, discriminators `0x2E3` and `0x3E4`, a Mosquitto on port 1890,
+logs in `logs/self-update-controller/`). Only what `packaging/deb/test-update.sh` does not cover:
+
+| Test | What it proves |
+|---|---|
+| `test_an_offer_is_shown_and_installed_over_mqtt_and_the_late_word_is_heard` | with `confirm = "local"` and `mqtt_start = true` the offer is on `<name>/status/update`; `<name>/set/update` installs nothing without an offer, with another number or with the version as text, and the offered version with its number; the image arrives byte for byte; the controller ends the update when it sees the new version, takes the later word of the node that it is updated, and the broker shows the end at once |
+
 ### Groups of the controller
 
 `scenarios/test_service_controller_groups.py` runs the service in controller mode with a
@@ -937,6 +986,19 @@ INTEROP_REGISTRY_PROBE=../../target/release/examples/registry_probe INTEROP_ENGI
 python -m pytest -v scenarios/test_controller_registry.py -k matterjs
 ```
 
+The scenarios of the self-update need the matter.js image and build the rest, which takes two
+release builds of the service. To build it beforehand, in an order in which the second build
+leaves the service in place:
+
+```sh
+F=role-controller,mgmt-api,self-update
+./build-next-service.sh 1.0.0 $F ../../target/interop-next/matter-rs ../../target
+cargo build --release -p matter-rs --features $F
+INTEROP_SERVICE_DUT=../../target/release/matter-rs \
+INTEROP_SERVICE_DUT_NEXT=../../target/interop-next/matter-rs INTEROP_ENGINE_INTERFACE=eth0 \
+python -m pytest -v scenarios/test_self_update_matterjs.py scenarios/test_self_update_controller.py
+```
+
 Without Docker (or without the images) the Docker scenarios are skipped; `INTEROP_REQUIRE_DOCKER=1`
 turns that into a failure, which is what the workflow sets.
 
@@ -972,7 +1034,8 @@ All settings are environment variables with defaults (`harness/config.py`):
 | `INTEROP_BLUETOOTH_CARGO` | `cargo test --release` | The cargo command the Bluetooth scenario runs the engine's test with, for example `cargo test` to use the development profile |
 | `INTEROP_CONTROLLER_PORT`, `INTEROP_CONTROLLER_DISCRIMINATOR` | `5560`, `3860` | UDP port and long discriminator of the probe's own node |
 | `INTEROP_REGISTRY_PROBE` | unset | Path of the built `registry_probe` example; without it the registry scenarios skip (fail with `INTEROP_REQUIRE_DOCKER=1`) |
-| `INTEROP_SERVICE_DUT` | unset | Path of the built `matter-rs` binary; without it the service scenarios build it with `cargo build --release -p matter-rs`. The scenarios of the controller need a build with the features `role-controller` and `mgmt-api` and build one when the variable is unset |
+| `INTEROP_SERVICE_DUT` | unset | Path of the built `matter-rs` binary; without it the service scenarios build it with `cargo build --release -p matter-rs`. The scenarios of the controller need a build with the features `role-controller` and `mgmt-api` and build one when the variable is unset. Those of the self-update build one with the feature `self-update` when this one is without it |
+| `INTEROP_SERVICE_DUT_NEXT` | unset | Path of the service as version 1.0.0 for the scenarios of the self-update; without it `build-next-service.sh` builds it |
 | `INTEROP_CONTROLLER_NODES` | `50` | Number of simulated devices of the controller's scale scenario |
 | `INTEROP_CONTROLLER_BRIDGE_ALL` | unset | `1`: the scale scenario commissions every simulated device with all its parts bridged on |
 | `INTEROP_SERVICE_DUT_PORT`, `INTEROP_SERVICE_DISCRIMINATOR` | `5542`, `3842` | UDP port and long discriminator of the service DUT |
