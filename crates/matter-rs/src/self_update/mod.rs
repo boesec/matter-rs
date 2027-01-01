@@ -19,7 +19,10 @@
 //! 1. **Ask.** A provider that announces itself is asked at once; the default providers the
 //!    ecosystems wrote are asked a short while after the start and then once a day
 //!    (`self_update.check`), and when `matter-rs self-update check` says so. A provider that
-//!    is busy is asked again when it said, a minute or two later at the earliest.
+//!    is busy is asked again when it said, a minute or two later at the earliest. A round
+//!    ends at the first offer; the providers it did not get to keep their time and are
+//!    asked first in the next round, which comes right after the offer has ended, or at
+//!    the next daily check while the offer waits for its confirmation.
 //! 2. **Consent.** With `confirm = "administrator"` the provider is told that the node
 //!    cannot ask anybody, so it offers only what its own user agreed to, and the offer is
 //!    the confirmation. With `confirm = "local"` the provider is told that the node asks
@@ -51,8 +54,9 @@
 //! the next fabric once its fabric is removed. Whatever outlives the moment it was learned
 //! in, the offer that waits for a confirmation and the record of an update that was handed
 //! over, therefore keeps what identifies the fabric ([`files::FabricIdentity`]) and is
-//! dropped when the index stands for another fabric by the time it is used: no token of one
-//! ecosystem is ever sent to another.
+//! dropped when the index stands for another fabric by the time it is used. An attempt
+//! notes who offered when the offer comes, and compares it before every later question to
+//! the provider and before the hand-over. No token of one ecosystem is ever sent to another.
 //!
 //! # Together with the updates of devices
 //!
@@ -75,6 +79,7 @@ pub(crate) mod image;
 pub(crate) mod cli;
 #[cfg(unix)]
 pub(crate) mod request;
+pub(crate) mod wire;
 // On Linux only, like the update helper the service works with.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests;
@@ -100,6 +105,7 @@ use tracing::{debug, info, warn};
 
 use self::files::{FabricIdentity, Pending, Spool};
 use self::helper::HelperStatus;
+pub(crate) use self::wire::{Refusal, RefusalKind, Request};
 use crate::update_turn::Turn;
 
 /// The running node, as far as an update of the service needs it.
@@ -401,27 +407,6 @@ pub(crate) fn answer_trial(spool: &Spool, status: &HelperStatus, version_text: &
     }
 }
 
-/// What is asked of the updates of the service.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Request {
-    /// What is going on.
-    Status,
-    /// Ask the default providers now.
-    Check,
-    /// Open the window in which an offer is installed, for this many minutes.
-    Allow {
-        /// The minutes; the default without them.
-        minutes: Option<u32>,
-    },
-    /// Install the offer that is shown, which has this version.
-    Install {
-        /// The version, as its number or as its text.
-        version: String,
-    },
-    /// End what is going on and close the window.
-    Cancel,
-}
-
 /// The request an interface names by an operation and the members of a JSON object: the
 /// management API's way of asking.
 ///
@@ -457,84 +442,6 @@ pub(crate) fn request_from(
             })
             .ok_or_else(|| invalid("`version` must be the version of the offer")),
         _ => Err(invalid("no such operation")),
-    }
-}
-
-/// Why a request was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RefusalKind {
-    /// The node takes no updates of the service.
-    Off,
-    /// An update is under way.
-    InProgress,
-    /// No ecosystem has named a provider.
-    NoProvider,
-    /// There is no such offer.
-    UnknownOffer,
-    /// The confirmation is the administrator's, not given here.
-    NotLocal,
-    /// The helper has the image.
-    TooLate,
-    /// The request is none.
-    Invalid,
-    /// The service cannot answer right now.
-    Unavailable,
-}
-
-#[cfg_attr(
-    not(unix),
-    allow(
-        dead_code,
-        reason = "the codes are read back by the command line, which only Unix has"
-    )
-)]
-impl RefusalKind {
-    const ALL: [Self; 8] = [
-        Self::Off,
-        Self::InProgress,
-        Self::NoProvider,
-        Self::UnknownOffer,
-        Self::NotLocal,
-        Self::TooLate,
-        Self::Invalid,
-        Self::Unavailable,
-    ];
-
-    /// The stable code of the refusal.
-    pub(crate) const fn code(self) -> &'static str {
-        match self {
-            Self::Off => "self_update_off",
-            Self::InProgress => "update_in_progress",
-            Self::NoProvider => "no_provider",
-            Self::UnknownOffer => "unknown_offer",
-            Self::NotLocal => "confirmation_not_local",
-            Self::TooLate => "too_late",
-            Self::Invalid => "invalid_request",
-            Self::Unavailable => "self_update_unavailable",
-        }
-    }
-
-    /// The refusal with this code.
-    pub(crate) fn from_code(code: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.code() == code)
-    }
-}
-
-/// A request that was refused: nothing was changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Refusal {
-    /// The kind, with its stable code.
-    pub(crate) kind: RefusalKind,
-    /// The reason, for people.
-    pub(crate) message: String,
-}
-
-impl Refusal {
-    pub(crate) fn new(kind: RefusalKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-        }
     }
 }
 
@@ -792,6 +699,23 @@ impl Context {
         }
     }
 
+    /// Whether the fabric of the provider of `offer` is still `fabric`, the one that offered.
+    async fn still_of(&self, offer: &UpdateOffer, fabric: FabricIdentity) -> Result<bool, Stopped> {
+        Ok(self.fabric_of(offer.provider).await? == Some(fabric))
+    }
+
+    /// Ends an attempt whose provider's fabric is not the one that offered any more.
+    async fn fabric_removed(&self, offer: &UpdateOffer) -> RoundEnd {
+        self.give_up(
+            offer,
+            "discarded",
+            "fabric removed",
+            "the fabric of the provider was removed; its offer is not for the fabric that \
+             has its place now",
+        )
+        .await
+    }
+
     /// Ends an attempt that did not get to a hand-over: the image is thrown away and the
     /// node is idle again, for a reason.
     async fn give_up(
@@ -866,6 +790,7 @@ impl Context {
     async fn consent(
         &self,
         offer: &UpdateOffer,
+        fabric: FabricIdentity,
         confirmed: Option<u32>,
     ) -> Result<Option<RoundEnd>, Stopped> {
         match self.settings.confirm {
@@ -887,12 +812,10 @@ impl Context {
                 Ok(None)
             }
             UpdateConfirmation::Local => {
-                let seen = || async {
-                    Ok::<_, Stopped>(Seen {
-                        offer: offer.clone(),
-                        fabric: self.fabric_of(offer.provider).await?,
-                        at: unix_seconds(),
-                    })
+                let seen = || Seen {
+                    offer: offer.clone(),
+                    fabric: Some(fabric),
+                    at: unix_seconds(),
                 };
                 match confirmed {
                     Some(version) if version == offer.version => Ok(None),
@@ -917,7 +840,7 @@ impl Context {
                             reason = "offer changed",
                             "self-update: nothing is installed"
                         );
-                        let seen = seen().await?;
+                        let seen = seen();
                         self.enter(Stage::WaitingForConsent, StateReason::Failure, Some(offer))
                             .await;
                         Ok(Some(RoundEnd::Changed(seen, outcome)))
@@ -931,7 +854,7 @@ impl Context {
                             "self-update: an update is offered and waits for its confirmation \
                              (`matter-rs self-update install`)"
                         );
-                        let seen = seen().await?;
+                        let seen = seen();
                         self.enter(Stage::WaitingForConsent, StateReason::Success, Some(offer))
                             .await;
                         Ok(Some(RoundEnd::NeedsConsent(seen)))
@@ -945,7 +868,13 @@ impl Context {
     /// it may be applied, and the hand-over to the helper.
     async fn take(&self, offer: UpdateOffer, confirmed: Option<u32>) -> Result<RoundEnd, Stopped> {
         let (settings, spool) = (&self.settings, &self.settings.spool);
-        if let Some(end) = self.consent(&offer, confirmed).await? {
+        // Who offers, taken now: the provider is named by the index of its fabric, and an
+        // attempt can last a day, in which the index may come to stand for another fabric.
+        // The token of the offer is for this fabric alone.
+        let Some(fabric) = self.fabric_of(offer.provider).await? else {
+            return Ok(self.fabric_removed(&offer).await);
+        };
+        if let Some(end) = self.consent(&offer, fabric, confirmed).await? {
             return Ok(end);
         }
         let helper = self.helper();
@@ -972,6 +901,9 @@ impl Context {
         );
         self.enter(Stage::Downloading, StateReason::Success, Some(&offer))
             .await;
+        if !self.still_of(&offer, fabric).await? {
+            return Ok(self.fabric_removed(&offer).await);
+        }
         let sink = match spool.begin_image() {
             Ok(sink) => sink,
             Err(error) => {
@@ -1061,21 +993,9 @@ impl Context {
             }
         };
 
-        if let Some(end) = self.ask_to_apply(&offer).await? {
+        if let Some(end) = self.ask_to_apply(&offer, fabric).await? {
             return Ok(end);
         }
-
-        // Who the provider is, while its fabric is still the one that offered.
-        let Some(fabric) = self.fabric_of(offer.provider).await? else {
-            return Ok(self
-                .give_up(
-                    &offer,
-                    "discarded",
-                    "fabric removed",
-                    "the fabric of the provider was removed",
-                )
-                .await);
-        };
         // Not while a device is being updated: the restart would cut its transfer.
         let mut said = false;
         while !self.turn.own_begins() {
@@ -1088,6 +1008,12 @@ impl Context {
                 );
             }
             tokio::time::sleep(settings.times.turn_poll).await;
+        }
+        // The wait may have been long: the record names the fabric that offered, and only
+        // while it is still there.
+        if !self.still_of(&offer, fabric).await? {
+            self.turn.own_ended();
+            return Ok(self.fabric_removed(&offer).await);
         }
         // From here to the hand-over nothing waits: the turn is either given back or kept
         // with the record of the update.
@@ -1120,11 +1046,19 @@ impl Context {
 
     /// Asks the provider whether the image may be applied, until it says yes or no. `None`
     /// when it may.
-    async fn ask_to_apply(&self, offer: &UpdateOffer) -> Result<Option<RoundEnd>, Stopped> {
+    async fn ask_to_apply(
+        &self,
+        offer: &UpdateOffer,
+        fabric: FabricIdentity,
+    ) -> Result<Option<RoundEnd>, Stopped> {
         let times = &self.settings.times;
         let began = Instant::now();
         let mut misses = 0;
         loop {
+            // The question carries the token of the offer.
+            if !self.still_of(offer, fabric).await? {
+                return Ok(Some(self.fabric_removed(offer).await));
+            }
             let wait = match self.node.side().ask_to_apply(offer.clone()).await {
                 Err(Error::NotRunning) => return Err(Stopped),
                 Ok(ApplyAnswer::Proceed { delay }) => {
@@ -1345,8 +1279,12 @@ impl Context {
 /// What kind of job is under way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Running {
-    /// A round of questions; the version that was asked for here, if one was.
-    Round { confirmed: Option<u32> },
+    /// A round of questions: the version that was asked for here, if one was, and the
+    /// providers the round was to ask.
+    Round {
+        confirmed: Option<u32>,
+        providers: Vec<UpdateProvider>,
+    },
     /// The helper has, or is to take, this update.
     Watch(Box<Pending>),
 }
@@ -1357,6 +1295,19 @@ struct Due {
     at: Instant,
     /// The provider was busy: it is waited for, and the node says so.
     busy: bool,
+    /// A round ended before it got to this provider. It is asked before the others, and
+    /// not while the offer of that round is fresh.
+    passed_over: bool,
+}
+
+impl Due {
+    const fn at(at: Instant) -> Self {
+        Self {
+            at,
+            busy: false,
+            passed_over: false,
+        }
+    }
 }
 
 /// The one that runs the updates of the service.
@@ -1368,6 +1319,8 @@ struct Actor {
     providers_stale: bool,
     due: BTreeMap<(u8, u64, u16), (UpdateProvider, Due)>,
     seen: Option<Seen>,
+    /// Until when the providers a round passed over leave the offer that waits alone.
+    fresh_until: Option<Instant>,
     last: Option<Outcome>,
 }
 
@@ -1393,11 +1346,16 @@ impl Actor {
     }
 
     fn start_round(&mut self, providers: Vec<UpdateProvider>, confirmed: Option<u32>) {
-        for provider in &providers {
-            self.due.remove(&key(*provider));
-        }
-        let job = Arc::clone(&self.context).round(providers, confirmed);
-        self.start(Running::Round { confirmed }, Box::pin(job));
+        // The times of the providers stay until each one was asked: a round ends at the
+        // first offer, and whoever stood behind it must not be forgotten.
+        let job = Arc::clone(&self.context).round(providers.clone(), confirmed);
+        self.start(
+            Running::Round {
+                confirmed,
+                providers,
+            },
+            Box::pin(job),
+        );
     }
 
     fn start_watch(&mut self, pending: Pending) {
@@ -1426,13 +1384,9 @@ impl Actor {
             let first_check = self.times().first_check;
             for provider in &providers {
                 if !were.contains(provider) {
-                    self.due.entry(key(*provider)).or_insert((
-                        *provider,
-                        Due {
-                            at: now + first_check,
-                            busy: false,
-                        },
-                    ));
+                    self.due
+                        .entry(key(*provider))
+                        .or_insert((*provider, Due::at(now + first_check)));
                 }
             }
         }
@@ -1489,7 +1443,7 @@ impl Actor {
     fn next_timer(&self) -> Option<Instant> {
         let window = self.context.shown().allowed_until.map(|(until, _)| until);
         let due = if self.job.is_none() {
-            self.due.values().map(|(_, due)| due.at).min()
+            self.due.values().map(|(_, due)| self.asked_at(due)).min()
         } else {
             None
         };
@@ -1509,34 +1463,50 @@ impl Actor {
         }
     }
 
-    /// Asks the providers whose time has come, when nothing is under way.
+    /// When a provider is asked: at its time, and one that a round passed over not before
+    /// the offer of that round has waited for a day. Without that it would be asked at
+    /// once, and what it offers would take the place of the offer that was just shown.
+    fn asked_at(&self, due: &Due) -> Instant {
+        match self.fresh_until {
+            Some(fresh_until) if due.passed_over && self.seen.is_some() => due.at.max(fresh_until),
+            _ => due.at,
+        }
+    }
+
+    /// Asks the providers whose time has come, when nothing is under way: first those a
+    /// round passed over and last the one whose offer waits, so that a provider that always
+    /// offers keeps nobody from its turn.
     fn ask_due(&mut self) {
         if self.job.is_some() {
             return;
         }
         let now = Instant::now();
-        let providers: Vec<UpdateProvider> = self
+        let mut due: Vec<(UpdateProvider, Due)> = self
             .due
             .values()
-            .filter(|(_, due)| due.at <= now)
-            .map(|(provider, _)| *provider)
+            .filter(|(_, due)| self.asked_at(due) <= now)
+            .copied()
             .collect();
+        // The one whose offer waits is asked last: it would offer again and end the round.
+        let offers = self.seen.as_ref().map(|seen| seen.offer.provider);
+        due.sort_by_key(|(provider, due)| (Some(*provider) == offers, !due.passed_over, due.at));
+        let providers: Vec<UpdateProvider> =
+            due.into_iter().map(|(provider, _)| provider).collect();
         if !providers.is_empty() {
             self.start_round(providers, None);
         }
     }
 
-    /// A round was ended before it said when its providers are asked next: the default
-    /// providers that have no time are asked a day from now.
-    fn ask_defaults_tomorrow(&mut self) {
-        if !self.context.settings.check {
-            return;
-        }
+    /// A round was ended here before it said which of its providers it asked: none of
+    /// them is asked again at once. The default providers are asked a day from now, and so
+    /// is one that announced itself and may not have been asked yet.
+    fn ask_tomorrow(&mut self, round: &[UpdateProvider]) {
         let at = Instant::now() + self.times().check_every;
-        for provider in &self.providers {
-            self.due
-                .entry(key(*provider))
-                .or_insert((*provider, Due { at, busy: false }));
+        for provider in round {
+            let waits = self.due.contains_key(&key(*provider));
+            if (self.context.settings.check && self.is_default(*provider)) || waits {
+                self.due.insert(key(*provider), (*provider, Due::at(at)));
+            }
         }
     }
 
@@ -1577,18 +1547,12 @@ impl Actor {
                 for (provider, answer) in &asked {
                     let due = match answer {
                         Asked::Busy(delay) => Some(Due {
-                            at: now + (*delay).max(times.busy_retry),
                             busy: true,
+                            ..Due::at(now + (*delay).max(times.busy_retry))
                         }),
                         _ if !(self.context.settings.check && self.is_default(*provider)) => None,
-                        Asked::Answered => Some(Due {
-                            at: now + times.check_every,
-                            busy: false,
-                        }),
-                        Asked::Unreachable => Some(Due {
-                            at: now + times.unreachable_retry,
-                            busy: false,
-                        }),
+                        Asked::Answered => Some(Due::at(now + times.check_every)),
+                        Asked::Unreachable => Some(Due::at(now + times.unreachable_retry)),
                     };
                     match due {
                         Some(due) => {
@@ -1599,15 +1563,31 @@ impl Actor {
                         }
                     }
                 }
-                let confirmed = match running {
-                    Running::Round { confirmed } => *confirmed,
-                    Running::Watch(_) => None,
+                let (confirmed, round) = match running {
+                    Running::Round {
+                        confirmed,
+                        providers,
+                    } => (*confirmed, providers.as_slice()),
+                    Running::Watch(_) => (None, &[][..]),
                 };
+                // The round ended at an offer before it got to these: they keep their
+                // time, whatever becomes of the offer, and are the first to be asked.
+                for provider in round {
+                    if asked.iter().all(|(asked, _)| asked != provider)
+                        && let Some((_, due)) = self.due.get_mut(&key(*provider))
+                    {
+                        due.passed_over = true;
+                    }
+                }
                 match end {
                     RoundEnd::Nothing => self.nothing_offered(&asked, confirmed.is_some()),
-                    RoundEnd::NeedsConsent(seen) => self.seen = Some(seen),
+                    RoundEnd::NeedsConsent(seen) => {
+                        self.seen = Some(seen);
+                        self.fresh_until = Some(now + times.check_every);
+                    }
                     RoundEnd::Changed(seen, outcome) => {
                         self.seen = Some(seen);
+                        self.fresh_until = Some(now + times.check_every);
                         self.record(outcome);
                     }
                     RoundEnd::Ended(outcome) => {
@@ -1871,13 +1851,13 @@ impl Actor {
                     Some(pending.version_text),
                 ))
             }
-            Some((Running::Round { .. }, job)) => {
+            Some((Running::Round { providers, .. }, job)) => {
                 let stage = context.stage();
                 let target = context.shown().target.clone();
                 // Dropped: the engine asks and fetches nothing more for it.
                 drop(job);
                 spool.discard_image();
-                self.ask_defaults_tomorrow();
+                self.ask_tomorrow(&providers);
                 let (version, text) =
                     target.map_or((None, None), |(version, text)| (Some(version), text));
                 Some((stage, version, text))
@@ -1950,10 +1930,7 @@ impl Actor {
                     Err(_) => break,
                     Ok(Event::UpdateProviderAnnounced(provider)) => {
                         info!(%provider, "self-update: a provider announced itself");
-                        self.due.insert(
-                            key(provider),
-                            (provider, Due { at: Instant::now(), busy: false }),
-                        );
+                        self.due.insert(key(provider), (provider, Due::at(Instant::now())));
                     }
                     Ok(Event::UpdateProvidersChanged) => self.providers_stale = true,
                     Ok(_) => {}
@@ -2046,6 +2023,7 @@ impl SelfUpdates {
             providers_stale: false,
             due: BTreeMap::new(),
             seen: None,
+            fresh_until: None,
             last: None,
         };
         Self {

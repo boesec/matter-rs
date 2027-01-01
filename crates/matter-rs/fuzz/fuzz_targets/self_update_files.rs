@@ -1,6 +1,8 @@
 //! Feeds arbitrary bytes to what the service reads for an update of itself: the status file of
-//! the update helper, the record of an update that was handed over, and a downloaded image.
-//! None of them may panic. A record that is read is written and read again as the same one and
+//! the update helper, the record of an update that was handed over, a downloaded image, and
+//! the request and result files of the command line. None of them may panic. A request or a
+//! result that is read is written and read again as the same one, and no request is served
+//! outside its time. A record that is read is written and read again as the same one and
 //! never shows its token; a status never shows its nonce; and no bytes pass the check of an
 //! image without a signature of a key that is trusted.
 //!
@@ -26,6 +28,9 @@ mod helper;
 #[allow(dead_code, reason = "the target uses the readers, not what the service does with them")]
 #[path = "../../src/self_update/image.rs"]
 mod image;
+#[allow(dead_code, reason = "the target uses the readers, not what the service does with them")]
+#[path = "../../src/self_update/wire.rs"]
+mod wire;
 
 /// A key nobody has the other half of: the generator of the curve. The fuzzer has no way to
 /// sign with it, so an image that passes has found a hole.
@@ -41,4 +46,5 @@ fuzz_target!(|data: &[u8]| {
     helper::check_status_promises(data);
     files::check_record_promises(data);
     image::check_image_promises(data, &TrustedKey::from_sec1(KEY));
+    wire::check_wire_promises(data);
 });

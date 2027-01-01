@@ -37,6 +37,13 @@ With only the first, the service starts as always, says in its log why the node 
 updates, and `matter-rs self-update status` says the same. The service reads the switch of the
 helper when it starts: after `matter-rs-update enable`, restart the service.
 
+A start without updates also makes the node forget the default providers its ecosystems wrote:
+a start with either switch off, with the helper not ready, or with the helper's status file
+missing or unreadable. The cluster that holds them is not on the node then, and what it kept is
+removed. Once both switches are on again the list is empty, so `check` and the daily check ask
+nobody. A check then comes only when a provider announces itself or when an ecosystem writes
+its provider again.
+
 The service reads what the helper says about itself from
 `/var/lib/matter-rs-update/status.json`. The environment variable `MATTER_RS_UPDATE_STATUS`
 names another file; that changes what the service believes about the helper, and nothing about
@@ -74,6 +81,17 @@ of an update, the providers the ecosystems named, an offer that waits for a conf
 the last attempt ended and what the update helper says about itself. `check` asks the
 providers now; by itself the service asks them shortly after its start and then once a day
 (`self_update.check`), and a provider that announces itself at once.
+
+The providers are asked one after the other, and a round ends at the first offer. Those it did
+not get to keep their turn, whatever becomes of that offer:
+
+- When the offer ends (installed and failed in the helper, refused, cancelled), they are asked
+  right after it.
+- While the offer waits for its confirmation they are left alone, so that it is not replaced
+  the moment it is shown. They are asked at the next daily check, before the provider whose
+  offer waits. What one of them offers then is the offer that is shown.
+
+A provider that only announced itself is asked once.
 
 `cancel` ends what is under way in every state, drops the offer that waits and closes the
 window. Only an image the update helper has taken cannot be taken back; the command says so.
@@ -124,8 +142,11 @@ and no update of a device begins from then until the service knows how its own u
 - A provider is named by the index of its fabric on this node, and an index is given to the
   next fabric when a fabric is removed. An offer that waits, and the record of an update that
   was handed over, therefore keep what identifies the fabric and are dropped when the index
-  stands for another fabric by the time they are used. No token of one ecosystem is ever sent
-  to another.
+  stands for another fabric by the time they are used. The same holds inside one attempt, which
+  can wait for its provider for a day: who offered is noted when the offer comes and compared
+  before every later question to the provider and before the image is handed over, and the
+  attempt ends with `fabric removed` when it is another fabric by then. No token of one
+  ecosystem is ever sent to another.
 - The token a provider gives with its offer is in no log line, no answer of the command line
   or the API and no `Debug` output. It is kept in `self-update/pending.json` in the state
   directory, which only the user of the service can read, until the update has ended.

@@ -17,10 +17,11 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tracing::warn;
 
-use super::{Refusal, RefusalKind, Request, SelfUpdates};
+use super::wire::{request_json, request_of, result_json, result_of, token_text};
+use super::{Refusal, Request, SelfUpdates};
 use crate::commissioning::files::{REQUEST_MAX_AGE, Token, remove, unix_seconds, write_with_mode};
 
 /// The file with what the command asks for.
@@ -31,38 +32,20 @@ pub(crate) const RESULT_FILE: &str = "self-update.result";
 /// The longest request or result that is read.
 const MAX_LEN: u64 = 64 * 1024;
 
-/// The longest version a request names.
-const MAX_VERSION_LEN: usize = 64;
-
-fn request_json(request: &Request, token: &Token, written: u64) -> Value {
-    let mut value = json!({ "token": token.as_str(), "written": written });
-    match request {
-        Request::Status => value["op"] = json!("status"),
-        Request::Check => value["op"] = json!("check"),
-        Request::Cancel => value["op"] = json!("cancel"),
-        Request::Allow { minutes } => {
-            value["op"] = json!("allow");
-            value["minutes"] = json!(minutes);
-        }
-        Request::Install { version } => {
-            value["op"] = json!("install");
-            value["version"] = json!(version);
-        }
-    }
-    value
-}
-
 /// Writes the request file.
 pub(crate) fn write_request(state_dir: &Path, request: &Request, token: &Token) -> io::Result<()> {
     write_with_mode(
         &state_dir.join(REQUEST_FILE),
-        &format!("{}\n", request_json(request, token, unix_seconds())),
+        &format!(
+            "{}\n",
+            request_json(request, token.as_str(), unix_seconds())
+        ),
         0o644,
     )
 }
 
 fn token_of(value: &Value) -> Option<Token> {
-    value["token"].as_str().and_then(Token::parse)
+    token_text(value).and_then(Token::parse)
 }
 
 fn read(path: &Path) -> io::Result<Option<Value>> {
@@ -81,31 +64,7 @@ pub(crate) fn remove_request(state_dir: &Path, token: &Token) -> bool {
 /// Reads what `value` asks for at the time `now` (seconds since the Unix epoch).
 pub(crate) fn parse_request(value: &Value, now: u64) -> Option<(Token, Request)> {
     let token = token_of(value)?;
-    let written = value["written"].as_u64()?;
-    if now.abs_diff(written) > REQUEST_MAX_AGE.as_secs() {
-        return None;
-    }
-    let request = match value["op"].as_str()? {
-        "status" => Request::Status,
-        "check" => Request::Check,
-        "cancel" => Request::Cancel,
-        "allow" => Request::Allow {
-            minutes: match &value["minutes"] {
-                Value::Null => None,
-                given => Some(u32::try_from(given.as_u64()?).ok()?),
-            },
-        },
-        "install" => {
-            let version = value["version"].as_str()?;
-            if version.is_empty() || version.len() > MAX_VERSION_LEN {
-                return None;
-            }
-            Request::Install {
-                version: version.to_owned(),
-            }
-        }
-        _ => return None,
-    };
+    let request = request_of(value, now, REQUEST_MAX_AGE.as_secs())?;
     Some((token, request))
 }
 
@@ -134,37 +93,14 @@ fn take_request(state_dir: &Path, now: u64) -> Option<(Token, Request)> {
     request
 }
 
-fn result_json(token: &Token, result: &Result<Value, Refusal>) -> Value {
-    match result {
-        Ok(answer) => json!({ "token": token.as_str(), "ok": answer }),
-        Err(refusal) => json!({
-            "token": token.as_str(),
-            "error": { "code": refusal.kind.code(), "message": refusal.message },
-        }),
-    }
-}
-
 /// Reads the result for the request with `token` and removes it; `None` while there is none.
 pub(crate) fn take_result(state_dir: &Path, token: &Token) -> Option<Result<Value, Refusal>> {
     let path = state_dir.join(RESULT_FILE);
-    let mut value = read(&path).ok()??;
+    let value = read(&path).ok()??;
     if token_of(&value).as_ref() != Some(token) {
         return None;
     }
-    let result = if value["ok"].is_object() {
-        Ok(value["ok"].take())
-    } else {
-        let error = &value["error"];
-        Err(Refusal::new(
-            error["code"]
-                .as_str()
-                .and_then(RefusalKind::from_code)
-                .unwrap_or(RefusalKind::Unavailable),
-            error["message"]
-                .as_str()
-                .unwrap_or("the service gave no reason"),
-        ))
-    };
+    let result = result_of(value);
     let _ = remove(&path);
     Some(result)
 }
@@ -180,7 +116,7 @@ pub(crate) async fn on_signal(updates: &SelfUpdates, state_dir: &Path) {
     // else's business.
     if let Err(error) = write_with_mode(
         &state_dir.join(RESULT_FILE),
-        &format!("{}\n", result_json(&token, &result)),
+        &format!("{}\n", result_json(token.as_str(), &result)),
         0o600,
     ) {
         warn!(%error, "the answer to `matter-rs self-update` cannot be written");
@@ -192,10 +128,11 @@ pub(crate) async fn on_signal(updates: &SelfUpdates, state_dir: &Path) {
 mod tests {
     use serde_json::json;
 
+    use super::super::RefusalKind;
     use super::{
-        REQUEST_FILE, REQUEST_MAX_AGE, RESULT_FILE, Refusal, RefusalKind, Request, Token,
-        parse_request, remove_request, request_json, result_json, take_request, take_result,
-        unix_seconds, write_request,
+        REQUEST_FILE, REQUEST_MAX_AGE, RESULT_FILE, Refusal, Request, Token, parse_request,
+        remove_request, request_json, result_json, take_request, take_result, unix_seconds,
+        write_request,
     };
     use crate::self_update::tests::Scratch;
 
@@ -255,7 +192,7 @@ mod tests {
         let install = Request::Install {
             version: String::from("1.2.4"),
         };
-        let good = request_json(&install, &Token::new(), 100);
+        let good = request_json(&install, Token::new().as_str(), 100);
         assert!(parse_request(&good, 100).is_some());
         for (member, value) in [
             ("token", json!("-")),
@@ -272,7 +209,11 @@ mod tests {
             bad[member] = value;
             assert_eq!(parse_request(&bad, 100), None, "{bad}");
         }
-        let allow = request_json(&Request::Allow { minutes: Some(5) }, &Token::new(), 100);
+        let allow = request_json(
+            &Request::Allow { minutes: Some(5) },
+            Token::new().as_str(),
+            100,
+        );
         for value in [
             json!("5"),
             json!(-1),
@@ -293,7 +234,7 @@ mod tests {
         assert_eq!(take_result(directory.path(), &own), None);
 
         let answer = Ok(json!({ "state": "idle" }));
-        std::fs::write(&path, result_json(&other, &answer).to_string()).unwrap();
+        std::fs::write(&path, result_json(other.as_str(), &answer).to_string()).unwrap();
         assert_eq!(take_result(directory.path(), &own), None);
         assert!(path.exists(), "the answer to another command stays");
         assert_eq!(take_result(directory.path(), &other), Some(answer));
@@ -301,7 +242,7 @@ mod tests {
 
         for kind in RefusalKind::ALL {
             let refusal = Err(Refusal::new(kind, "a reason"));
-            std::fs::write(&path, result_json(&own, &refusal).to_string()).unwrap();
+            std::fs::write(&path, result_json(own.as_str(), &refusal).to_string()).unwrap();
             assert_eq!(take_result(directory.path(), &own), Some(refusal));
         }
     }

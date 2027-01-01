@@ -1036,6 +1036,162 @@ async fn a_provider_that_announces_itself_is_asked_at_once() {
     updates.stop().await;
 }
 
+/// A second fabric with a provider of its own that has `script`; `default` makes the fabric
+/// name it as its default provider.
+fn second_provider(bench: &Bench, script: FakeProvider, default: bool) -> UpdateProvider {
+    let second = provider_on(2);
+    bench.fake.add_fabric(fabric(2, 0xA2)).expect("a fabric");
+    bench.fake.set_provider(second, script).expect("a provider");
+    if default {
+        bench
+            .fake
+            .write_default_provider(second.fabric, Some(second))
+            .expect("a default provider");
+    }
+    second
+}
+
+fn questions_to(bench: &Bench, provider: UpdateProvider) -> usize {
+    bench
+        .fake
+        .provider_questions()
+        .iter()
+        .filter(|(asked, _)| *asked == provider)
+        .count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_behind_one_whose_offer_waits_is_asked_at_the_next_check_and_first() {
+    let bench = Bench::new("behind-waiting", UpdateConfirmation::Local).await;
+    bench.offer(NEXT);
+    let second = second_provider(&bench, FakeProvider::empty(), true);
+    let updates = bench.start();
+
+    // The round ends at the offer of the first: the second was not asked.
+    until_state(&updates, "waiting-for-consent").await;
+    assert_eq!(bench.fake.provider_questions(), [(provider(), true)]);
+    // Not at once either: what it says would take the place of the offer just shown.
+    tokio::time::sleep(Duration::from_secs(3 * 3600)).await;
+    assert_eq!(bench.fake.provider_questions().len(), 1);
+
+    // At the next daily check it is asked, and before the one that offered.
+    tokio::time::sleep(Duration::from_secs(22 * 3600)).await;
+    let asked = bench.fake.provider_questions();
+    assert_eq!(
+        asked,
+        [(provider(), true), (second, true), (provider(), true)]
+    );
+    let status = status(&updates).await;
+    assert_eq!(status["state"], "waiting-for-consent");
+    assert_eq!(status["offer"]["provider"]["fabric_index"], 1);
+
+    // And day after day: the one that always offers keeps nobody from its turn.
+    tokio::time::sleep(Duration::from_secs(25 * 3600)).await;
+    assert_eq!(questions_to(&bench, second), 2);
+    updates.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_behind_one_whose_offer_is_dropped_here_is_asked_then() {
+    let bench = Bench::new("behind-cancelled", UpdateConfirmation::Local).await;
+    bench.offer(NEXT);
+    let second = second_provider(&bench, FakeProvider::empty(), true);
+    let updates = bench.start();
+    until_state(&updates, "waiting-for-consent").await;
+    assert_eq!(questions_to(&bench, second), 0);
+
+    updates.call(Request::Cancel).await.unwrap();
+    until("the question to the second provider", &updates, |_| {
+        questions_to(&bench, second) == 1
+    })
+    .await;
+    // The one that offered is not asked again before its day is over.
+    assert_eq!(questions_to(&bench, provider()), 1);
+    updates.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_behind_one_whose_image_failed_in_the_helper_is_asked_after_it() {
+    let bench = Bench::new("behind-failed", UpdateConfirmation::Administrator).await;
+    bench.offer(NEXT);
+    let second = second_provider(&bench, FakeProvider::empty(), true);
+    let updates = bench.start();
+    until_handed_over(&bench, &updates).await;
+    assert_eq!(questions_to(&bench, second), 0);
+    // Nobody is asked while the helper has the image.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(questions_to(&bench, second), 0);
+
+    bench.helper_takes(NEXT, "checking");
+    bench.helper_says(json!({
+        "last": { "result": "refused", "reason": "bad signature", "to": NEXT, "at": unix_now() + 1 },
+    }));
+    until_ended(&updates, "bad signature").await;
+    until("the question to the second provider", &updates, |_| {
+        questions_to(&bench, second) == 1
+    })
+    .await;
+    assert_eq!(questions_to(&bench, provider()), 1);
+    updates.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_provider_that_announced_itself_behind_one_that_offers_is_not_forgotten() {
+    let bench = Bench::new("behind-announced", UpdateConfirmation::Administrator).await;
+    // The default provider keeps an attempt waiting, so that two announcements come
+    // while something is under way and are answered in one round.
+    bench.provide(FakeProvider {
+        apply: ApplyAnswer::Wait {
+            delay: Duration::from_secs(600),
+        },
+        ..FakeProvider::offering(bench.image(NEXT))
+    });
+    let updates = bench.start();
+    until_state(&updates, "delayed-on-apply").await;
+
+    let offers = UpdateProvider {
+        node: NodeId::new(0x78),
+        ..provider()
+    };
+    bench
+        .fake
+        .set_provider(offers, FakeProvider::offering(bench.image(LATER)))
+        .unwrap();
+    let second = second_provider(&bench, FakeProvider::empty(), false);
+    bench.fake.announce_provider(offers).unwrap();
+    bench.fake.announce_provider(second).unwrap();
+    // Both announcements are taken in before the attempt ends.
+    status(&updates).await;
+    status(&updates).await;
+    status(&updates).await;
+    bench.provide(FakeProvider {
+        apply: ApplyAnswer::Discard,
+        ..FakeProvider::offering(bench.image(NEXT))
+    });
+
+    // The first that announced itself offers, and its image goes to the helper: the
+    // second, which is no default provider of anybody, has not been asked.
+    until_handed_over(&bench, &updates).await;
+    assert_eq!(questions_to(&bench, offers), 1);
+    assert_eq!(questions_to(&bench, second), 0);
+
+    bench.helper_takes(LATER, "checking");
+    bench.helper_says(json!({
+        "last": { "result": "refused", "reason": "bad signature", "to": LATER, "at": unix_now() + 1 },
+    }));
+    until_ended(&updates, "bad signature").await;
+    until(
+        "the question to the one that announced itself",
+        &updates,
+        |_| questions_to(&bench, second) == 1,
+    )
+    .await;
+    // Asked once, as every provider that only announced itself.
+    tokio::time::sleep(Duration::from_secs(30 * 3600)).await;
+    assert_eq!(questions_to(&bench, second), 1);
+    updates.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_default_providers_are_asked_after_the_start_and_then_once_a_day() {
     let bench = Bench::new("daily", UpdateConfirmation::Administrator).await;
@@ -1525,6 +1681,44 @@ async fn an_offer_of_a_fabric_that_is_gone_is_no_offer_for_the_fabric_that_has_i
     assert_eq!(status["providers"], json!([]));
     assert_eq!(bench.fake.provider_questions().len(), asked);
     assert!(!bench.handed_over());
+    updates.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_attempt_ends_when_the_fabric_that_offered_is_gone_while_it_waits() {
+    let bench = Bench::new("reuse-attempt", UpdateConfirmation::Administrator).await;
+    bench.provide(FakeProvider {
+        apply: ApplyAnswer::Wait {
+            delay: Duration::from_secs(600),
+        },
+        ..FakeProvider::offering(bench.image(NEXT))
+    });
+    let updates = bench.start();
+    until_state(&updates, "delayed-on-apply").await;
+
+    // While the provider keeps the node waiting, its fabric is removed, and another one
+    // gets its index, with a provider of the same node id that would let the image be
+    // applied.
+    bench
+        .node
+        .running
+        .remove_fabric(FabricIndex::new(1))
+        .await
+        .unwrap();
+    bench.fake.add_fabric(fabric(1, 0xB2)).unwrap();
+    bench
+        .fake
+        .set_provider(provider(), FakeProvider::offering(bench.image(NEXT)))
+        .unwrap();
+
+    // The question with the token of the offer is not put to it, and nothing of the
+    // attempt is kept under its name.
+    let status = until_ended(&updates, "fabric removed").await;
+    assert_eq!(status["last"]["result"], "discarded");
+    assert!(!bench.handed_over());
+    assert_eq!(bench.spool().read_pending(), None);
+    assert!(!bench.spool().path(files::PART).exists());
+    assert!(!bench.turn.is_own());
     updates.stop().await;
 }
 
