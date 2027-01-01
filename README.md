@@ -174,9 +174,12 @@ The packages contain the bridge with the MQTT adapter, the controller, Bluetooth
 of the machine's Wi-Fi by the commissioner that pairs the node over Bluetooth
 ([`doc/pairing-over-bluetooth.md`](doc/pairing-over-bluetooth.md)), lent Bluetooth
 radios and the management API they come in through, Thread networks and the support for a Thread
-radio of the machine ([release packages](doc/builds.md#release-packages)), not the web UI. They
+radio of the machine, and updates of the service itself over Matter
+([release packages](doc/builds.md#release-packages)), not the web UI. They
 run as a bridge until the configuration says `mode = "controller"`, and the management API and the
-Thread radio are off until `[management]` and `[thread.radio]` are configured.
+Thread radio are off until `[management]` and `[thread.radio]` are configured. Updates of the
+service itself are off until root runs `matter-rs-update enable` and the configuration says
+`[self_update] enabled = true` ([`doc/self-update.md`](doc/self-update.md)).
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
@@ -188,7 +191,8 @@ sha256sum --check --ignore-missing SHA256SUMS
 sudo apt install ./matter-rs_VERSION_amd64.deb
 ```
 
-The package installs `/usr/bin/matter-rs` and the systemd unit, creates the system user and group
+The package installs `/usr/bin/matter-rs` and the systemd unit, the update helper
+`matter-rs-update` with its two units (not enabled, see above), creates the system user and group
 `matter-rs`, lets that user talk to the Bluetooth service (a D-Bus policy) and set up Wi-Fi in
 NetworkManager (the polkit rule `/usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules`) or in
 `wpa_supplicant` (the D-Bus policy `/usr/share/dbus-1/system.d/matter-rs-wifi.conf`), both of
@@ -199,7 +203,8 @@ allows and how to take it away), and on the first install writes a starter confi
 shipped). The first install enables the unit but does not start it: edit the configuration, check it
 with `matter-rs validate /etc/matter-rs/config.toml`, then `sudo systemctl start matter-rs`. An
 upgrade keeps the configuration and the mode and owner of `/etc/matter-rs`. Removing or purging the
-package keeps `/etc/matter-rs` and the state in `/var/lib/matter-rs` (fabrics and keys). Removing
+package keeps `/etc/matter-rs` and the state in `/var/lib/matter-rs` (fabrics and keys); it switches
+the updates of the service off, and a purge removes the helper's own `/var/lib/matter-rs-update`. Removing
 also leaves the unit enabled or disabled as it was, so a reinstall finds it that way. Purge disables
 the unit and removes the service user and group, and a later install enables it again and gives what
 belonged to a user or group that no longer exists to `matter-rs`. If the old group number has been
@@ -210,7 +215,8 @@ given to another group in the meantime, the package changes nothing there;
 agent for a Thread radio of your own. It is not needed for matter-rs, starts nothing when it is
 installed, and is described in [`doc/otbr-package.md`](doc/otbr-package.md).
 
-**Tarball (any Linux).** It holds the binary, the systemd unit, the example drop-in
+**Tarball (any Linux).** It holds the binary, the update helper and its two units (of use only
+to a package of your own: without a package manager there is nothing to update), the systemd unit, the example drop-in
 `config-write.conf.example`, the D-Bus policy `matter-rs-bluetooth.conf` (needed for Bluetooth
 only), the polkit rule `49-matter-rs-wifi.rules` (needed only where a commissioner sets up the
 Wi-Fi of the machine) with the example that takes its rights away, the licence and this README.
@@ -223,7 +229,8 @@ sudo install -m 0755 matter-rs-VERSION-x86_64-unknown-linux-musl/matter-rs /usr/
 ```
 
 The packaging scripts are in `packaging/deb/`; `packaging/deb/test-install.sh DEB` runs the install
-test of the `.deb` in a Debian container (podman or docker).
+test of the `.deb` in a Debian container (podman or docker), and `packaging/deb/test-update.sh`
+an update over Matter from one release to the next in a container with systemd.
 
 ## Running as a service
 

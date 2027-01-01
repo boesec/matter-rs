@@ -73,8 +73,14 @@ can lend its radio without a `[bluetooth.proxy]` table and `matter-rs nodes radi
 ([A radio on another machine](controller.md#a-radio-on-another-machine)). Thread networks are
 kept only with a `[thread]` section ([Thread networks](controller.md#thread-networks)), and the
 service asks a border router agent only with a `[thread.radio]` table. Installing or updating a
-package starts no agent, enables no further unit and needs no further package. They are built with the Cargo profile `release`, which prefers speed to size, and the
-release workflow refuses a binary of more than 30,000,000 bytes.
+package starts no agent, enables no further unit and needs no further package. The `.deb` and
+the tarball also carry the update helper `matter-rs-update` and its two units, for
+[updates of the service itself over Matter](self-update.md): the watch for images is not
+enabled, and nothing is asked or installed until root runs `matter-rs-update enable` and the
+configuration has `[self_update] enabled = true`. The container image has no helper; it is
+replaced, not updated. They are built with the Cargo profile `release`, which prefers speed to size, and the
+release workflow refuses a binary of more than 30,000,000 bytes, and an update helper of more
+than 2,000,000.
 
 What the system has to provide:
 

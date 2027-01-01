@@ -2,11 +2,14 @@
 
 A matter-rs node can take a newer release of matter-rs the way any Matter device takes its
 firmware: an ecosystem or another controller it is paired with offers the release, the node
-downloads it, and it is installed. This page describes the side of the service. It needs a
-build with the Cargo feature `self-update` (off by default, and in no release package yet):
+downloads it, and it is installed. The release packages for Debian and Ubuntu carry everything
+for it, switched off: nothing is asked, fetched or installed until you switch it on as
+described in [Switching it on](#switching-it-on). A build of your own needs the Cargo feature
+`self-update` (off by default) and the helper:
 
 ```sh
 cargo build --release --features self-update
+cargo build --release -p matter-rs-updater --bin matter-rs-update
 ```
 
 ## Who does what
@@ -25,17 +28,40 @@ All of this is for Linux, where the packages and the update helper are. On anoth
 build with the feature reads the section and says that there are no packages for it
 (`no-packages`).
 
-## Two switches
+## Switching it on
 
-The node takes updates only when both are on:
+The node takes updates only when two switches are on, and the package installs both of them
+off:
 
-1. `[self_update] enabled = true` in the configuration (see the
-   [configuration reference](config.md)), and
-2. the update helper, which root switches on with `sudo matter-rs-update enable`.
+1. the update helper, which root switches on, and
+2. `[self_update] enabled = true` in the configuration (see the
+   [configuration reference](config.md)).
 
-With only the first, the service starts as always, says in its log why the node takes no
-updates, and `matter-rs self-update status` says the same. The service reads the switch of the
-helper when it starts: after `matter-rs-update enable`, restart the service.
+```sh
+sudo matter-rs-update enable          # the helper: starts the watch for images
+sudoedit /etc/matter-rs/config.toml   # [self_update] enabled = true
+sudo systemctl restart matter-rs
+matter-rs self-update status          # "takes updates", or the reason why not
+```
+
+With only one of them the service starts as always, says in its log why the node takes no
+updates, and `matter-rs self-update status` says the same:
+
+| Reason | Meaning |
+|---|---|
+| `not-configured` | `[self_update] enabled` is not `true` |
+| `helper-not-installed` | The helper has never written its status: it is not installed, or `matter-rs-update enable` was never run |
+| `helper-not-enabled` | The helper was switched off with `matter-rs-update disable` |
+| `helper-not-ready` | The helper cannot install anything here; its own reason is shown, for example `this build has no release key` or that `matter-rs` is not installed as a package |
+| `helper-status-unreadable` | The status file of the helper is there and cannot be read |
+| `other-state-directory` | The service keeps its state somewhere else than the helper looks ([below](#where-the-image-is-handed-over)) |
+| `no-packages` | The system is not Linux |
+
+**`matter-rs-update enable` does not restart the service.** It is a command of root about the
+helper, and the bridge may be in use at that moment; the service goes by the switch from its
+next start on, which the command says. `matter-rs-update disable` works the same way: the
+watch for images stops at once, so nothing is installed any more, and the service stops
+offering itself for updates at its next start.
 
 A start without updates also makes the node forget the default providers its ecosystems wrote:
 a start with either switch off, with the helper not ready, or with the helper's status file
@@ -48,6 +74,68 @@ The service reads what the helper says about itself from
 `/var/lib/matter-rs-update/status.json`. The environment variable `MATTER_RS_UPDATE_STATUS`
 names another file; that changes what the service believes about the helper, and nothing about
 what the helper installs.
+
+### What is installed for it
+
+| Path | What |
+|---|---|
+| `/usr/lib/matter-rs/matter-rs-update` | The helper, a program of its own, statically linked and under 2 MB |
+| `/usr/sbin/matter-rs-update` | The command for root: `enable`, `disable`, `status`, `forget-failed` |
+| `/usr/lib/systemd/system/matter-rs-update.path` | The watch: starts the helper when an image lies where the service hands it over, and while an installation is under way. Not enabled by the package; `enable` and `disable` switch it |
+| `/usr/lib/systemd/system/matter-rs-update.service` | Runs the helper once, as root, without a network. Never enabled or started by hand |
+| `/var/lib/matter-rs-update/` | The helper's own directory (root, mode 0711), made when it first runs: `status.json` (0644, what the service reads), its journal, the list of versions that failed and the way back while an installation is under way |
+
+The service itself gets nothing new: no capability, no sudo rule, no polkit rule, no write
+access outside of its state directory. The unit of the helper has no network
+(`PrivateNetwork`, `IPAddressDeny=any`), cannot gain rights (`NoNewPrivileges`), sees no home
+directory and no device, and keeps six capabilities, the ones the package manager and the
+maintainer scripts need to write files and set their owners. It cannot protect the system
+directories from itself: installing a package is writing to them.
+
+A tarball holds the helper and the two units as well, for those who build a package of their
+own. Without a package manager there is nothing for the helper to install: it says
+`not installed from the package`, and the service takes no updates.
+
+### Where the image is handed over
+
+The helper takes an image from `/var/lib/matter-rs/self-update/offer.ota` and from nowhere
+else, whatever the configuration says: a path in a file the service user can write would be a
+path the service chooses, and the service is what the helper does not trust. The service makes
+`self-update/` in its state directory (mode 0700, its own) when it takes updates, and the
+helper tells in its status where it looks. A service whose state directory is another one
+(`[state] dir`, or a unit with another `XDG_STATE_HOME`) says `other-state-directory` and
+takes no updates. The packages use `/var/lib/matter-rs`.
+
+The helper treats everything there as hostile: it follows no link, takes only a plain file
+with one name, of a sensible size, copies it into its own directory before it looks at it, and
+never runs the new program as root, not to check the configuration either.
+
+## What the helper does with an image
+
+1. It copies the image and checks it: the signature against the keys it was built with, the
+   architecture, that the version is newer, that it has not failed here before, and that the
+   way back from it is possible.
+2. It builds the way back, the package of the installed version from the files on the disk,
+   and lets the new program check the configuration as the user of the service.
+3. It installs the package with `dpkg`, which restarts the service, and waits for the new
+   version to say that it is alive and to stay up.
+4. Then the update is final. When the new version does not start, does not say that it is
+   alive, or does not stay up, the helper installs the version before again and remembers the
+   one that failed.
+
+Every step is written down first, so a power loss at any point ends in one of the two
+versions, installed completely: the watch starts the helper again when the machine is back.
+The configuration and the state of the service are never touched. `matter-rs-update status`
+prints the helper's status, with how the last attempt ended; `journalctl -u matter-rs-update`
+has its log.
+
+## Removing the package, and upgrading by hand
+
+`apt remove matter-rs` switches updates off (the watch is stopped and disabled) and removes the
+helper's status; `apt purge` also removes `/var/lib/matter-rs-update`. While the helper is in
+the middle of an installation the removal is refused, and says so: wait for it to end. An
+upgrade with `apt install ./matter-rs_VERSION_amd64.deb` works as always and keeps the switch
+as it is. Installing an older version by hand is possible, too; the helper only goes forward.
 
 ## Whose confirmation counts
 
@@ -150,6 +238,51 @@ and no update of a device begins from then until the service knows how its own u
 - The token a provider gives with its offer is in no log line, no answer of the command line
   or the API and no `Debug` output. It is kept in `self-update/pending.json` in the state
   directory, which only the user of the service can read, until the update has ended.
+
+## Releases, images and keys
+
+This part is for whoever publishes releases.
+
+An update image is the `.deb` of a release in the Matter OTA file format, with a description
+that is signed: package, version, architecture, size and digest of the package, and the oldest
+version it can go back to. `cargo xtask update-image build` makes one and
+`cargo xtask update-image verify` checks one against the keys in the source;
+`packaging/deb/build-images.sh` does both for the packages of a release.
+
+- **The keys.** The public keys a release trusts are constants in
+  `crates/update-image/src/keys.rs` (`RELEASE_KEYS`). There is no other way to make a helper
+  trust a key: no option, no file, no variable. While the list is empty, a helper installs
+  nothing and says `this build has no release key`. `cargo xtask update-key new DIR` makes a
+  key pair in a directory outside of every repository and prints the line for the source; the
+  private key is written to one file and shown nowhere.
+- **Two keys from the start.** The signing key is a secret of the release workflow. The
+  recovery key is kept offline and signs a release by hand on the day the signing key is lost.
+- **The release workflow** (`.github/workflows/release.yml`, job `images`) signs the two
+  packages of a pushed tag with the secret `UPDATE_SIGNING_KEY` and verifies each image against
+  the keys in the source, so a key that is not in the source fails the release instead of
+  publishing images nobody accepts. Without the secret the job says so and the release has
+  packages and tarballs only; an image without a signature is never written. A run started by
+  hand signs with a key made in the job, names the files `*.TEST-KEY.ota` and publishes
+  nothing: it shows that the job works, and no installation accepts such a file.
+- **Pre-releases get no images.** `1.2.0-rc1` has the software version number of `1.2.0`, and
+  Matter compares the number.
+- **The way back.** `packaging/deb/rollback-floor` names the oldest version a release can go
+  back to. Raise it in the release that changes the state or the configuration in a way older
+  versions cannot read: an installation older than that is then refused (`no way back`) and
+  has to take a release in between first.
+- **Changing a key** takes three releases, because an installation only installs what the
+  helper it has trusts. Release A trusts the old key. Release B adds the new key to
+  `RELEASE_KEYS` and is signed with the old one (and the new one, if you like: set
+  `MATTER_RS_UPDATE_SIGNING_KEY_2`). Release C drops the old key and is signed with the new
+  one. An installation of A that is offered C refuses it (`unknown key`) and gets there
+  through B. Keep B available for as long as installations of A may exist.
+
+Two tests run the real thing in a container with systemd, with keys made for the run:
+`crates/updater/tests/container/run.sh` (the helper against every kind of image, file and power
+loss, and a change of the key) and `packaging/deb/test-update.sh` (the package of a release,
+a controller that offers updates, the way back and an update to its end; with
+`--on root@HOST` on a machine kept for tests instead, where the unit of the helper runs with
+every restriction).
 
 ## Not there yet
 
