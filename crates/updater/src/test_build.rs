@@ -2,8 +2,9 @@
 //! itself. It is the helper with three differences, and exists only where the feature
 //! `insecure-test-build` is on, which no release has:
 //!
-//! - it also trusts the public key its build was given in `MATTER_RS_UPDATE_TEST_KEY`, a
-//!   constant of this program like the release keys of the other one;
+//! - it also trusts the public key its build was given in `MATTER_RS_UPDATE_TEST_KEY` and a
+//!   second one in `MATTER_RS_UPDATE_TEST_KEY_2`, constants of this program like the release
+//!   keys of the other one, which has two as well while a key is being changed;
 //! - it takes shorter waiting times from its environment;
 //! - it stops after the step named in the file `test-pause-at` of its directory, so that a
 //!   test can take the power away there.
@@ -24,8 +25,13 @@ fn main() -> ExitCode {
     use matter_rs_updater::cli::Build;
 
     let mut keys = RELEASE_KEYS.to_vec();
-    if let Some(key) = option_env!("MATTER_RS_UPDATE_TEST_KEY").and_then(TrustedKey::from_hex) {
-        keys.push(key);
+    for given in [
+        option_env!("MATTER_RS_UPDATE_TEST_KEY"),
+        option_env!("MATTER_RS_UPDATE_TEST_KEY_2"),
+    ] {
+        if let Some(key) = given.and_then(TrustedKey::from_hex) {
+            keys.push(key);
+        }
     }
     let seconds = |name: &str| {
         std::env::var(name)

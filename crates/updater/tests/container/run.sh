@@ -12,10 +12,11 @@
 #
 # What it does:
 #
-# - makes two throw-away key pairs and builds the helper's program for tests (feature
-#   `insecure-test-build`) so that it trusts the first one, into a target directory of its own;
+# - makes three throw-away key pairs and builds the helper's program for tests (feature
+#   `insecure-test-build`) so that it trusts the first one, and twice more for a change of the
+#   key, into a target directory of its own;
 # - builds stub packages of the service inside the container (stub-package.sh), with the real
-#   maintainer scripts and the real unit, and wraps them into signed images on the host;
+#   maintainer scripts and the real units, and wraps them into signed images on the host;
 # - installs the first package, starts the service, switches updates on, and then puts one
 #   offer after the other where the service would put it, as the user of the service.
 #
@@ -67,14 +68,25 @@ mkdir -p "$out" "$keys"
 xtask() { (cd "$root" && "$cargo" run --quiet --package matter-rs-xtask -- "$@"); }
 xtask update-key new "$keys/trusted" >/dev/null
 xtask update-key new "$keys/other" >/dev/null
-public_key="$(grep -v '^#' "$keys"/trusted/*.public | head -n 1)"
-(cd "$root" && MATTER_RS_UPDATE_TEST_KEY="$public_key" "$cargo" build --quiet --release \
-    --package matter-rs-updater --features insecure-test-build \
-    --bin matter-rs-update-test-build --target "$target" \
-    --target-dir "$root/target/updater-test")
-install -m 755 "$root/target/updater-test/$target/release/matter-rs-update-test-build" \
-    "$out/matter-rs-update"
-"$out/matter-rs-update" --version | grep -q 'TEST BUILD' || { say "not a test build"; exit 1; }
+xtask update-key new "$keys/next" >/dev/null
+public() { grep -v '^#' "$keys/$1"/*.public | head -n 1; }
+
+# helper FILE KEY [KEY]: the helper's program for tests, built to trust those keys.
+helper() {
+    (cd "$root" && MATTER_RS_UPDATE_TEST_KEY="$(public "$2")" \
+        MATTER_RS_UPDATE_TEST_KEY_2="${3:+$(public "$3")}" "$cargo" build --quiet --release \
+        --package matter-rs-updater --features insecure-test-build \
+        --bin matter-rs-update-test-build --target "$target" \
+        --target-dir "$root/target/updater-test")
+    install -m 755 "$root/target/updater-test/$target/release/matter-rs-update-test-build" \
+        "$out/$1"
+    "$out/$1" --version | grep -q 'TEST BUILD' || { say "not a test build"; exit 1; }
+}
+# The helper of most versions, and the two of a change of the key: the one of the release
+# that brings the new key, and the one of the release that drops the old key.
+helper matter-rs-update trusted
+helper helper-both trusted next
+helper helper-next next
 
 say "== container"
 "$engine" build --quiet --tag "$image" --file "$here/Containerfile" "$here" >/dev/null
@@ -96,14 +108,17 @@ wait_boot
 
 # ---- packages and images ---------------------------------------------------------------
 
-# package VERSION KIND
-package() { in_c /repo/crates/updater/tests/container/stub-package.sh "$1" "$2"; }
+# package VERSION KIND [HELPER]
+package() { in_c /repo/crates/updater/tests/container/stub-package.sh "$@"; }
 
-# image VERSION [KEY [ARCH [FLOOR]]]: the package of VERSION as a signed image VERSION.ota.
+# image VERSION [KEY [ARCH [FLOOR [SECOND KEY]]]]: the package of VERSION as a signed image
+# VERSION.ota.
 image() {
-    local key="${2:-trusted}" arch="${3:-amd64}" floor="${4:-1.0.0}"
-    # The private key goes through the environment, never through an argument.
-    MATTER_RS_UPDATE_SIGNING_KEY="$(cat "$keys/$key"/*.secret)" xtask update-image build \
+    local key="${2:-trusted}" arch="${3:-amd64}" floor="${4:-1.0.0}" second="${5:-}"
+    # The private keys go through the environment, never through an argument.
+    MATTER_RS_UPDATE_SIGNING_KEY="$(cat "$keys/$key"/*.secret)" \
+        MATTER_RS_UPDATE_SIGNING_KEY_2="${second:+$(cat "$keys/$second"/*.secret)}" \
+        xtask update-image build \
         --package "$out/matter-rs_$1_amd64.deb" --arch "$arch" --version "$1" \
         --rollback-floor "$floor" --out "$out/$1.ota" >/dev/null
     chmod a+r "$out/$1.ota"
@@ -244,6 +259,11 @@ say "== first installation"
 # documentation, but still lists it among the files of a package.
 in_c sh -c "echo 'path-exclude=/usr/share/doc/*' >/etc/dpkg/dpkg.cfg.d/no-documentation"
 package 1.0.0 good
+# The units are the ones of the package. A helper built for tests reads its waiting times
+# from a file, which this addition to the unit gives it; a helper of a release reads none.
+in_c sh -c "mkdir -p /etc/systemd/system/matter-rs-update.service.d \
+    && printf '[Service]\nEnvironmentFile=-/etc/matter-rs-update-test.env\n' \
+        >/etc/systemd/system/matter-rs-update.service.d/test.conf"
 in_c dpkg --install /out/matter-rs_1.0.0_amd64.deb >/dev/null
 [ "$(in_c systemctl is-enabled matter-rs-update.path)" = disabled ] \
     || { say "FAILED: updates are on after an installation"; exit 1; }
@@ -446,5 +466,56 @@ say "ok: power loss in the middle of the installation -> installed 1.7.0"
 say "== after all that, an update still goes through"
 release 1.8.0 good
 update 1.8.0.ota installed "" 1.8.0
+current=1.8.0
+
+# ---- a change of the key ---------------------------------------------------------------
+
+# Three releases: A trusts the old key (what is installed), B the old and the new one, C the
+# new one only. An installation gets from A to C through B and in no other way.
+say "== a change of the key"
+# The keys the installed helper trusts, as it says itself. The status file is written by the
+# helper that did the update, which is the one of the version before.
+key_ids() { in_c /usr/lib/matter-rs/matter-rs-update --self-test | grep -v '^TEST BUILD$' | paste -sd, -; }
+old_key="$(key_ids)"
+case "$old_key" in *,*) fail "the helper of A trusts more than one key: $old_key" ;; esac
+
+# C straight after A: signed with a key that A has never heard of.
+package 1.9.2 good helper-next
+image 1.9.2 next
+update 1.9.2.ota refused "unknown key" "$current"
+
+# B does not start: the way back brings the helper of A with it, and the keys of A.
+package 1.9.0 exits helper-both
+image 1.9.0 trusted amd64 1.0.0 next
+update 1.9.0.ota "rolled back" "did not start" "$current"
+[ "$(key_ids)" = "$old_key" ] || fail "after the way back the helper trusts $(key_ids), not $old_key"
+
+# B, signed with both keys: A takes it for the old one.
+package 1.9.1 good helper-both
+image 1.9.1 trusted amd64 1.0.0 next
+update 1.9.1.ota installed "" 1.9.1
+current=1.9.1
+both_keys="$(key_ids)"
+case "$both_keys" in
+"$old_key",* | *,"$old_key") ;;
+*) fail "the helper of B trusts $both_keys, not the key of A and a second one" ;;
+esac
+
+# C, signed with the new key only: B takes it.
+update 1.9.2.ota installed "" 1.9.2
+current=1.9.2
+new_key="$(key_ids)"
+case "$both_keys" in
+"$new_key",* | *,"$new_key") ;;
+*) fail "the helper of C trusts $new_key, which is none of $both_keys" ;;
+esac
+[ "$new_key" != "$old_key" ] || fail "the helper of C still trusts the old key"
+
+# From C on the old key signs nothing that is installed, and the new one does.
+package 1.9.3 good helper-next
+image 1.9.3 trusted
+update 1.9.3.ota refused "unknown key" "$current"
+image 1.9.3 next
+update 1.9.3.ota installed "" 1.9.3
 
 say "all scenarios passed"

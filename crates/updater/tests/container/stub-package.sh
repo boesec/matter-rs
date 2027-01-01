@@ -1,9 +1,9 @@
 #!/bin/sh
 # Builds a package `matter-rs` for the test of the update helper, inside the test container:
 # the real maintainer scripts and the real unit of the service around a program that is a
-# shell script, the helper under test and its units.
+# shell script, the helper under test and the units of the package.
 #
-#   stub-package.sh VERSION KIND
+#   stub-package.sh VERSION KIND [HELPER]
 #
 # KIND says how the "service" of that version behaves:
 #   good          runs and gives its sign of life
@@ -16,17 +16,20 @@
 #   brokenhelper  good, but its update helper does not work
 #
 # /repo is the checkout (read-only), /out receives matter-rs_VERSION_amd64.deb and holds the
-# helper under test as /out/matter-rs-update.
+# helper under test as /out/matter-rs-update. HELPER names another file of /out to be the
+# helper of this version: one that was built to trust other keys.
 set -eu
 
 version="$1"
 kind="$2"
+helper="${3:-matter-rs-update}"
 stage="$(mktemp -d)"
 chmod 755 "$stage"
-# The unit of the service where the package has it today, /lib: on a system with a merged
-# /usr that is a link, which the way back must not take for a file of the package.
+# One file below /lib, which the real package no longer has: on a system with a merged /usr
+# that is a link, which the way back must not take for a file of the package.
 mkdir -p "$stage/usr/bin" "$stage/usr/lib/matter-rs" "$stage/usr/lib/systemd/system" \
-    "$stage/lib/systemd/system" "$stage/usr/share/doc/matter-rs" "$stage/DEBIAN"
+    "$stage/lib/matter-rs" "$stage/usr/share/doc/matter-rs" "$stage/DEBIAN"
+echo "matter-rs $version" >"$stage/lib/matter-rs/below-lib"
 # Documentation, as the real package has it: a system that excludes it never installs it,
 # and the way back must be built without it.
 echo "matter-rs $version" >"$stage/usr/share/doc/matter-rs/README"
@@ -92,11 +95,11 @@ if [ "$kind" = brokenhelper ]; then
     printf '#!/bin/sh\nexit 1\n' >"$stage/usr/lib/matter-rs/matter-rs-update"
     chmod 755 "$stage/usr/lib/matter-rs/matter-rs-update"
 else
-    install -m 755 /out/matter-rs-update "$stage/usr/lib/matter-rs/matter-rs-update"
+    install -m 755 "/out/$helper" "$stage/usr/lib/matter-rs/matter-rs-update"
 fi
-install -m 644 /repo/packaging/systemd/matter-rs.service "$stage/lib/systemd/system/"
-install -m 644 /repo/crates/updater/tests/container/matter-rs-update.path \
-    /repo/crates/updater/tests/container/matter-rs-update.service \
+install -m 644 /repo/packaging/systemd/matter-rs.service \
+    /repo/packaging/systemd/matter-rs-update.path \
+    /repo/packaging/systemd/matter-rs-update.service \
     "$stage/usr/lib/systemd/system/"
 
 sed -e "s/@VERSION@/$version/" -e "s/@ARCH@/amd64/" /repo/packaging/deb/control.in \
