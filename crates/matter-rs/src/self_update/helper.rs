@@ -83,6 +83,8 @@ pub(crate) struct HelperStatus {
     pub(crate) last: Option<Last>,
     /// The versions that failed here and are not tried again.
     pub(crate) failed: Vec<String>,
+    /// The directory the helper takes offers from, when it says so.
+    pub(crate) offers: Option<String>,
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -133,6 +135,7 @@ impl HelperStatus {
                 at: last["at"].as_u64(),
             }),
             failed: texts(&value["failed"]),
+            offers: text(&value["offers"]),
         })
     }
 
@@ -172,6 +175,7 @@ impl HelperStatus {
                 "at": last.at,
             })),
             "failed": self.failed,
+            "offers": self.offers,
         })
     }
 }
@@ -318,7 +322,7 @@ mod tests {
         "target":"1.2.4","nonce":"000102030405060708090a0b0c0d0e0f",
         "last":{"result":"rolled back","reason":"did not start","detail":null,
                 "from":"1.2.3","to":"1.2.4","at":1798761600},
-        "failed":["1.2.4"]}"#;
+        "failed":["1.2.4"],"offers":"/var/lib/matter-rs/self-update"}"#;
 
     #[test]
     fn the_file_of_the_helper_is_read() {
@@ -344,6 +348,7 @@ mod tests {
                     at: Some(1_798_761_600),
                 }),
                 failed: vec![String::from("1.2.4")],
+                offers: Some(String::from("/var/lib/matter-rs/self-update")),
             }
         );
         assert!(status.installs("1.2.4"));

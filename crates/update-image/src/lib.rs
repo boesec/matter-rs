@@ -85,7 +85,7 @@ pub use file::{
 };
 pub use keys::{KEY_ID_LEN, KeyId, PUBLIC_KEY_LEN, RELEASE_KEYS, REVOKED_KEYS, Trust, TrustedKey};
 pub use manifest::{Architecture, FORMAT, Manifest, PACKAGE, PRODUCT, Target};
-pub use version::software_version_of;
+pub use version::{package_version_of, software_version_of};
 
 /// The first bytes of a payload: a name and the version of the container.
 pub const MAGIC: [u8; 8] = *b"MRSUPD\0\x01";

@@ -41,8 +41,11 @@ pub fn main(build: &Build<'_>) -> ExitCode {
     let [command] = arguments.as_slice() else {
         return usage();
     };
+    let layout = Layout::system();
+    let offers = layout.state.join(layout.offers);
     let helper = Helper {
         version: env!("CARGO_PKG_VERSION"),
+        offers: offers.to_str().unwrap_or_default(),
         test_build: build.test,
         // Asked only by the commands that write the status file.
         enabled: matches!(command.as_str(), "run" | "forget-failed") && path_unit_enabled(),
@@ -162,6 +165,7 @@ fn idle_status(system: &mut RealSystem, helper: &Helper<'_>) -> Status {
         not_ready: found.as_ref().err().map(|why| why.name().to_owned()),
         installed: found.ok().map(|installation| installation.version),
         failed: tools::failed_versions(&system.read_failed()),
+        offers: helper.offers.to_owned(),
         ..Status::default()
     }
 }

@@ -11,7 +11,7 @@
 //!  "nonce":"000102030405060708090a0b0c0d0e0f",
 //!  "last":{"result":"rolled back","reason":"did not start","detail":null,
 //!          "from":"1.2.3","to":"1.2.4","at":1798761600},
-//!  "failed":["1.2.4"]}
+//!  "failed":["1.2.4"],"offers":"/var/lib/matter-rs/self-update"}
 //! ```
 //!
 //! `phase` is `null` while no update is in progress; `last` is how the last attempt ended.
@@ -68,6 +68,10 @@ pub struct Status {
     pub last: Option<Finished>,
     /// The versions that failed here and are not tried again.
     pub failed: Vec<String>,
+    /// The directory the helper takes offers from and reads the sign of life in. The
+    /// service compares it with where it puts them: one with another state directory would
+    /// hand its images to nobody.
+    pub offers: String,
 }
 
 impl Status {
@@ -115,6 +119,8 @@ impl Status {
         }
         out.push_str(",\"failed\":");
         list(&mut out, &self.failed);
+        out.push_str(",\"offers\":");
+        string(&mut out, &self.offers);
         out.push_str("}\n");
         out
     }
@@ -186,6 +192,7 @@ mod tests {
                 at: 1_798_761_600,
             }),
             failed: vec!["1.2.4".to_owned(), "1.2.5".to_owned()],
+            offers: "/var/lib/matter-rs/self-update".to_owned(),
         };
         let text = status.to_json();
         assert!(text.ends_with("}\n"));
@@ -208,6 +215,7 @@ mod tests {
         );
         assert_eq!(value["last"]["at"], 1_798_761_600_u64);
         assert_eq!(value["failed"][1], "1.2.5");
+        assert_eq!(value["offers"], "/var/lib/matter-rs/self-update");
     }
 
     #[test]

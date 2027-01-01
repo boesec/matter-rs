@@ -16,7 +16,8 @@ use matter_rs_engine::update::ImageHeader;
 use matter_rs_engine::{ProductId, VendorId};
 use matter_rs_update_image::sign::{SecretKey, describe, seal};
 use matter_rs_update_image::{
-    Architecture, Fault, Trust, TrustedKey, Verified, sha256, software_version_of, verify_image,
+    Architecture, Fault, Trust, TrustedKey, Verified, package_version_of, sha256,
+    software_version_of, verify_image,
 };
 
 /// The environment variable `update-image build` reads the private key from: 64 hexadecimal
@@ -235,7 +236,7 @@ fn build(args: &BuildArgs, built: &str, keys: &[SecretKey]) -> Result<String, St
         ));
     }
     // The package manager's spelling of a pre-release, as the package is built with.
-    let package_version = args.version.replacen('-', "~", 1);
+    let package_version = package_version_of(&args.version);
     let package =
         fs::read(&args.package).map_err(|error| format!("{}: {error}", args.package.display()))?;
     if package.is_empty() {

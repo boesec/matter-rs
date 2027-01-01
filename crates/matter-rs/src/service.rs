@@ -653,7 +653,7 @@ async fn serve_bridge(
     // configuration asks for it and the update helper is switched on. Otherwise the node
     // is what it always was.
     #[cfg(feature = "self-update")]
-    let self_update_plan = crate::self_update::Plan::at_start(&config.self_update);
+    let self_update_plan = crate::self_update::Plan::at_start(&config.self_update, &state_dir);
     #[cfg(feature = "self-update")]
     let engine = if self_update_plan.takes_updates() {
         engine.taking_updates()

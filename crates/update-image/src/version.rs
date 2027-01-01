@@ -45,9 +45,31 @@ pub const fn software_version_of(version: &str) -> Option<u32> {
     Some(major * 1_000_000 + minor * 1_000 + patch + 1)
 }
 
+/// The version of the package that carries the release `version`: the same text, except
+/// that the `-` before a pre-release suffix is the package manager's `~`, so that
+/// `1.2.3~rc1` sorts before `1.2.3`. This is the text the package is built with, the one a
+/// manifest states, and the one a running service names itself with to the update helper.
+#[must_use]
+pub fn package_version_of(version: &str) -> String {
+    version.replacen('-', "~", 1)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::software_version_of;
+    use super::{package_version_of, software_version_of};
+
+    #[test]
+    fn a_package_spells_a_pre_release_with_a_tilde() {
+        assert_eq!(package_version_of("1.2.3"), "1.2.3");
+        assert_eq!(package_version_of("1.2.3-rc1"), "1.2.3~rc1");
+        // Only the first: what follows belongs to the suffix.
+        assert_eq!(package_version_of("1.2.3-rc1-2"), "1.2.3~rc1-2");
+        // Both spellings are the same release to Matter.
+        assert_eq!(
+            software_version_of(&package_version_of("1.2.3-rc1")),
+            software_version_of("1.2.3-rc1")
+        );
+    }
 
     #[test]
     fn the_number_rises_with_the_release_and_is_never_zero() {

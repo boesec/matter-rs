@@ -216,6 +216,7 @@ fn offer(bytes: &[u8]) {
         version: "0.0.0",
         test_build: false,
         enabled: true,
+        offers: "/var/lib/matter-rs/self-update",
         trust: Trust::new(&*KEY, &[]),
         timing: Timing::default(),
     };

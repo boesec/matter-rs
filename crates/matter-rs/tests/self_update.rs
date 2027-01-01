@@ -71,6 +71,12 @@ impl Service {
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).expect("set the mode");
         let status = directory.join("helper-status.json");
         if let Some(helper) = helper {
+            // The helper of these tests takes its offers from where this service puts
+            // them, unless a test says otherwise.
+            let mut helper = helper.clone();
+            if helper.get("offers").is_none() {
+                helper["offers"] = json!(directory.join("state/self-update"));
+            }
             fs::write(&status, helper.to_string()).expect("write the status of the helper");
         }
         let log = fs::File::create(directory.join("log")).expect("create the log");
@@ -229,6 +235,23 @@ fn the_node_takes_updates_only_with_both_switches() {
             .unwrap()
             .contains("development build")
     );
+    service.stop();
+
+    // A helper that takes its offers from another directory than this service's: a service
+    // with a state directory of its own would hand its images to nobody.
+    let elsewhere = helper(json!({ "offers": "/var/lib/matter-rs/self-update" }));
+    let service = Service::start("other-state", "enabled = true", Some(&elsewhere));
+    let status = service.status();
+    assert_eq!(status["enabled"], false, "{status}");
+    assert_eq!(status["reason"], "other-state-directory", "{status}");
+    assert!(
+        status["message"]
+            .as_str()
+            .unwrap()
+            .contains("/var/lib/matter-rs/self-update"),
+        "{status}"
+    );
+    assert_eq!(service.refused(&["check"]), "self_update_off");
     service.stop();
 
     // The helper alone: the section decides, and nothing is said about it in the log.

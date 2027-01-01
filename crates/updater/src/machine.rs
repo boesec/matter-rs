@@ -96,6 +96,8 @@ pub struct Helper<'a> {
     pub enabled: bool,
     /// The keys an image must be signed with.
     pub trust: Trust<'a>,
+    /// The directory offers are taken from, for the status file.
+    pub offers: &'a str,
     /// How long it waits.
     pub timing: Timing,
 }
@@ -152,6 +154,7 @@ pub fn run<S: System>(system: &mut S, helper: &Helper<'_>) -> Outcome {
                 .iter()
                 .map(|key| key.id().to_string())
                 .collect(),
+            offers: helper.offers.to_owned(),
             ..Status::default()
         },
         system,

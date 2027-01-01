@@ -212,7 +212,7 @@ impl Settings {
             check: config.check,
             max_image_size: config.max_image_size,
             running: crate::identity::SOFTWARE_VERSION,
-            version_text: String::from(env!("CARGO_PKG_VERSION")),
+            version_text: package_version(),
             arch,
             trust: Trust::release(),
             spool: Spool::in_state_dir(state_dir),
@@ -220,6 +220,12 @@ impl Settings {
             times: Times::default(),
         }
     }
+}
+
+/// The version of this program as its package spells it: what the update helper compares
+/// the sign of life and its own records with.
+fn package_version() -> String {
+    matter_rs_update_image::package_version_of(env!("CARGO_PKG_VERSION"))
 }
 
 /// Why the node takes no updates of the service.
@@ -240,6 +246,10 @@ pub(crate) enum Off {
     NoPackages,
     /// The node that runs does not take updates, whatever was asked of its engine.
     NoRequestor,
+    /// The helper takes offers from another directory than the one this service puts them
+    /// into: the service runs with another state directory than the package's. With the
+    /// directory the helper named, when it named one.
+    OtherStateDir(Option<String>),
 }
 
 impl Off {
@@ -253,6 +263,7 @@ impl Off {
             Self::HelperNotReady(_) => "helper-not-ready",
             Self::NoPackages => "no-packages",
             Self::NoRequestor => "no-requestor",
+            Self::OtherStateDir(_) => "other-state-directory",
         }
     }
 
@@ -280,6 +291,14 @@ impl Off {
             }
             Self::NoPackages => String::from("there are no packages of matter-rs for this system"),
             Self::NoRequestor => String::from("the node that runs takes no updates"),
+            Self::OtherStateDir(Some(watched)) => format!(
+                "the update helper takes images from {watched} only, and this service keeps \
+                 its state elsewhere (`state.dir`): it would hand its images to nobody"
+            ),
+            Self::OtherStateDir(None) => String::from(
+                "the update helper does not say where it takes images from, so this service \
+                 cannot tell whether its state directory is the one",
+            ),
         }
     }
 }
@@ -290,7 +309,11 @@ impl Off {
 /// # Errors
 ///
 /// Why not.
-pub(crate) fn decide(config: &SelfUpdateConfig, status: &helper::Read) -> Result<(), Off> {
+pub(crate) fn decide(
+    config: &SelfUpdateConfig,
+    status: &helper::Read,
+    spool: &std::path::Path,
+) -> Result<(), Off> {
     if !config.enabled {
         return Err(Off::NotConfigured);
     }
@@ -308,6 +331,12 @@ pub(crate) fn decide(config: &SelfUpdateConfig, status: &helper::Read) -> Result
     if !status.ready {
         return Err(Off::HelperNotReady(status.not_ready.clone()));
     }
+    // The helper takes images from one fixed directory, which no configuration of the
+    // service changes. Compared by their parts: a trailing separator makes no difference,
+    // a link does.
+    if status.offers.as_deref().map(std::path::Path::new) != Some(spool) {
+        return Err(Off::OtherStateDir(status.offers.clone()));
+    }
     Ok(())
 }
 
@@ -323,9 +352,9 @@ pub(crate) struct Plan {
 impl Plan {
     /// Reads the helper's status and decides; why the node takes no updates although the
     /// configuration asks for them is said in the log, once.
-    pub(crate) fn at_start(config: &SelfUpdateConfig) -> Self {
+    pub(crate) fn at_start(config: &SelfUpdateConfig, state_dir: &std::path::Path) -> Self {
         let read = helper::read(&helper::status_path());
-        let decision = decide(config, &read);
+        let decision = decide(config, &read, &Spool::in_state_dir(state_dir).path(""));
         match &decision {
             Ok(()) => info!("self-update: the node takes updates of matter-rs over Matter"),
             Err(Off::NotConfigured) => {}
@@ -361,11 +390,7 @@ impl Plan {
         if config.enabled
             && let Some(status) = &self.status
         {
-            answer_trial(
-                &Spool::in_state_dir(state_dir),
-                status,
-                env!("CARGO_PKG_VERSION"),
-            );
+            answer_trial(&Spool::in_state_dir(state_dir), status, &package_version());
         }
         let off = match (self.decision, node, image::this_architecture()) {
             (Ok(()), Some(node), Some(arch)) => {

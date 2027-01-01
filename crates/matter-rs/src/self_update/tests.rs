@@ -466,9 +466,34 @@ fn the_node_takes_updates_only_when_the_section_and_the_helper_are_switched_on()
     };
     let says =
         |text: &str| helper::Read::Status(Box::new(HelperStatus::parse(text.as_bytes()).unwrap()));
-    let ready = says(r#"{"enabled":true,"ready":true}"#);
+    let spool = Path::new("/var/lib/matter-rs/self-update");
+    let decide = |config: &SelfUpdateConfig, status: &helper::Read| decide(config, status, spool);
+    let ready = says(r#"{"enabled":true,"ready":true,"offers":"/var/lib/matter-rs/self-update"}"#);
 
     assert_eq!(decide(&on, &ready), Ok(()));
+    // A trailing separator is the same directory.
+    assert_eq!(
+        decide(
+            &on,
+            &says(r#"{"enabled":true,"ready":true,"offers":"/var/lib/matter-rs/self-update/"}"#)
+        ),
+        Ok(())
+    );
+    // A helper that takes its offers from elsewhere, or does not say from where, would
+    // never see an image of this service.
+    assert_eq!(
+        decide(
+            &on,
+            &says(r#"{"enabled":true,"ready":true,"offers":"/srv/matter/self-update"}"#)
+        ),
+        Err(Off::OtherStateDir(Some(String::from(
+            "/srv/matter/self-update"
+        ))))
+    );
+    assert_eq!(
+        decide(&on, &says(r#"{"enabled":true,"ready":true}"#)),
+        Err(Off::OtherStateDir(None))
+    );
     // The section alone, and the helper alone, switch nothing on.
     assert_eq!(
         decide(&SelfUpdateConfig::default(), &ready),
@@ -504,6 +529,7 @@ fn the_node_takes_updates_only_when_the_section_and_the_helper_are_switched_on()
         Off::HelperNotReady(None),
         Off::NoPackages,
         Off::NoRequestor,
+        Off::OtherStateDir(None),
     ];
     let names: std::collections::BTreeSet<_> = all.iter().map(Off::name).collect();
     assert_eq!(names.len(), all.len());
