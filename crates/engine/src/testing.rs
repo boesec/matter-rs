@@ -40,9 +40,20 @@
 //! [`FakeEngine::setting_up_wifi`] works on a [`FakeHost`], and
 //! [`FakeEngine::commission_over_bluetooth`] is the commissioner that reaches the node over
 //! Bluetooth and hands it a Wi-Fi.
+//!
+//! And so are updates of the node's own software: a fake built with
+//! [`FakeEngine::taking_updates`] takes them from the providers a test scripts
+//! ([`FakeProvider`], [`FakeEngine::set_provider`]), which an administrator writes as the
+//! default of its fabric ([`FakeEngine::write_default_provider`]) or which announce
+//! themselves ([`FakeEngine::announce_provider`]). What the node shows and what it told its
+//! providers is in [`FakeEngine::update_state`], [`FakeEngine::reported_update_states`] and
+//! [`FakeEngine::applied_updates`]. The default providers live in the memory of the fake,
+//! as its fabrics do. The fake answers every call at once: it has no time before
+//! [`Running::endpoints_ready`] in which a call would wait.
 
 mod controller;
 mod host_wifi;
+mod self_update;
 pub mod update;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -72,6 +83,7 @@ use crate::storage::Storage;
 use crate::value::Value;
 
 pub use host_wifi::{FakeHost, FakeHostWifi};
+pub use self_update::{FakeProvider, FakeQuery, ReportedState};
 
 pub use controller::{
     FakeAttribute, FakeCluster, FakeCommand, FakeControllerEngine, FakeDevice, FakeDeviceConfig,
@@ -182,6 +194,8 @@ struct State {
     wifi: Option<FakeHost>,
     /// Why the last attempt to join a Wi-Fi failed.
     wifi_fault: Option<WifiFault>,
+    /// What the node keeps of the updates of its own software, if it takes them.
+    updates: Option<self_update::Updates>,
 }
 
 /// What marks the placeholder QR text of a fake that advertises over Bluetooth.
@@ -255,6 +269,7 @@ impl FakeEngine {
                     host_network: false,
                     wifi: None,
                     wifi_fault: None,
+                    updates: None,
                 }),
             }),
         }
@@ -1251,6 +1266,13 @@ impl State {
             return Err(Error::UnknownFabric(fabric));
         }
         self.push_event(Event::FabricRemoved(fabric));
+        if self
+            .updates
+            .as_mut()
+            .is_some_and(|updates| updates.fabric_removed(fabric))
+        {
+            self.push_event(Event::UpdateProvidersChanged);
+        }
         if self.fabrics.is_empty() {
             // The fake's groups are those of its one client, which is gone with the last fabric.
             self.groups.clear();
@@ -1295,6 +1317,9 @@ impl State {
             self.push_event(Event::FabricRemoved(index));
         }
         self.groups.clear();
+        if let Some(updates) = &mut self.updates {
+            updates.reset();
+        }
         self.commissioned = false;
         self.window = None;
         self.push_commissioning_changed();
@@ -1358,6 +1383,9 @@ impl State {
             let _ = block_on_within(host.backend().revert(), Duration::from_secs(30));
         }
         self.wifi_fault = None;
+        if let Some(updates) = &mut self.updates {
+            updates.started();
+        }
         self.running = true;
         self.identity = Some(identity);
         self.role = Some(role);
@@ -1386,9 +1414,16 @@ impl Engine for FakeEngine {
         _storage: Arc<dyn Storage>,
     ) -> BoxFuture<'_, Result<Box<dyn Running>, Error>> {
         Box::pin(async move {
-            self.shared.lock().start(identity, &network, role)?;
+            let takes_updates = {
+                let mut state = self.shared.lock();
+                state.start(identity, &network, role)?;
+                state.updates.is_some()
+            };
             let running: Box<dyn Running> = Box::new(FakeRunning {
                 shared: Arc::clone(&self.shared),
+                self_update: takes_updates.then(|| self_update::FakeSelfUpdate {
+                    shared: Arc::clone(&self.shared),
+                }),
             });
             Ok(running)
         })
@@ -1403,6 +1438,8 @@ impl Engine for FakeEngine {
 #[derive(Debug)]
 struct FakeRunning {
     shared: Arc<Shared>,
+    /// The side that takes updates, on a node that does.
+    self_update: Option<self_update::FakeSelfUpdate>,
 }
 
 impl Running for FakeRunning {
@@ -1531,6 +1568,12 @@ impl Running for FakeRunning {
             state.require_running()?;
             Ok(state.host_wifi())
         })
+    }
+
+    fn self_update(&self) -> Option<&dyn crate::self_update::SelfUpdate> {
+        self.self_update
+            .as_ref()
+            .map(|side| side as &dyn crate::self_update::SelfUpdate)
     }
 
     fn capabilities(&self) -> Capabilities {

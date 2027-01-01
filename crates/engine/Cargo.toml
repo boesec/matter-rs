@@ -45,6 +45,10 @@ name = "fake_engine"
 required-features = ["testing"]
 
 [[test]]
+name = "fake_self_update"
+required-features = ["testing"]
+
+[[test]]
 name = "contract_fake"
 required-features = ["testing"]
 

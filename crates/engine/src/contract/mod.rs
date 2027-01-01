@@ -62,6 +62,7 @@ pub mod controller;
 mod controller_cases;
 pub mod host_wifi;
 mod host_wifi_cases;
+mod self_update_cases;
 mod update_cases;
 
 use alloc::boxed::Box;
@@ -100,6 +101,10 @@ pub use cases::{
 pub use host_wifi_cases::{
     a_host_with_a_network_is_offered_no_wifi, a_host_without_a_network_is_given_a_wifi,
     a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was, host_wifi_is_off_unless_asked_for,
+};
+pub use self_update_cases::{
+    self_update_fetches_and_applies_an_offered_image, self_update_is_off_unless_asked_for,
+    self_update_providers_belong_to_their_fabric, self_update_refuses_what_was_not_offered,
 };
 
 use crate::engine::{Engine, Event, Running};
@@ -252,6 +257,54 @@ pub trait EngineUnderTest: Sync {
     fn host_wifi(&self) -> Option<HostWifiFixture> {
         None
     }
+
+    /// A fresh engine whose node takes updates of its own software, with a provider of
+    /// updates, for the cases about that; `None`, the default, for an engine that takes
+    /// none. Those cases then only check that the engine says so.
+    fn self_update(&self) -> Option<SelfUpdateFixture> {
+        None
+    }
+}
+
+/// An engine that was told that its node takes updates of its own software, with a provider
+/// of updates as the suite sees it.
+pub struct SelfUpdateFixture {
+    /// A fresh engine whose node takes updates. The cases start it with the identity, the
+    /// network and the attestation of the [`EngineUnderTest`], and once more with the next
+    /// software version.
+    pub engine: Box<dyn Engine>,
+    /// A node that provides updates and is no administrator of the node yet.
+    pub provider: Box<dyn ProviderUnderTest>,
+    /// How long a case waits for a conversation between the node and the provider, and
+    /// for what the provider does, before it fails.
+    pub patience: Duration,
+}
+
+/// A node that provides updates to the node under test, as the suite sees it.
+pub trait ProviderUnderTest {
+    /// Commissions `node`, which is running and commissionable, into the fabric of the
+    /// provider, and returns the provider as the node names it from then on. Called once,
+    /// before anything else.
+    fn join(&self, node: &dyn Running) -> crate::self_update::UpdateProvider;
+
+    /// Writes itself as the default provider of its fabric on the node.
+    fn become_default(&self);
+
+    /// Has `image`, a whole image file for the node, from now on, in place of what it had,
+    /// and announces itself to the node.
+    fn offer(&self, image: Vec<u8>);
+
+    /// Takes its offer back: it has nothing for the node any more, and the image it
+    /// offered is not to be applied.
+    fn withdraw(&self);
+
+    /// Waits up to `patience` until the provider knows that the node runs the version it
+    /// offered, and returns that version.
+    fn saw_applied(&self, patience: Duration) -> Option<u32>;
+
+    /// The state of its update the node shows to the provider right now, read as an
+    /// administrator reads it; `None` when the node shows none.
+    fn node_state(&self) -> Option<crate::update::RequestorState>;
 }
 
 /// An engine that was told to set up the Wi-Fi of its host, with that host, the radio it
@@ -443,6 +496,22 @@ pub const CASES: &[(&str, Case)] = &[
         "a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was",
         a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was,
     ),
+    (
+        "self_update_is_off_unless_asked_for",
+        self_update_is_off_unless_asked_for,
+    ),
+    (
+        "self_update_providers_belong_to_their_fabric",
+        self_update_providers_belong_to_their_fabric,
+    ),
+    (
+        "self_update_fetches_and_applies_an_offered_image",
+        self_update_fetches_and_applies_an_offered_image,
+    ),
+    (
+        "self_update_refuses_what_was_not_offered",
+        self_update_refuses_what_was_not_offered,
+    ),
 ];
 
 /// Expands to one `#[test]` function per case of the engine contract suite.
@@ -495,6 +564,10 @@ macro_rules! contract_tests {
             a_host_with_a_network_is_offered_no_wifi,
             a_host_without_a_network_is_given_a_wifi,
             a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was,
+            self_update_is_off_unless_asked_for,
+            self_update_providers_belong_to_their_fabric,
+            self_update_fetches_and_applies_an_offered_image,
+            self_update_refuses_what_was_not_offered,
         }
     };
     (@cases $eut:expr; $($case:ident),* $(,)?) => {
@@ -830,7 +903,7 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), CASES.len(), "every case is listed once");
-        assert_eq!(CASES.len(), 36);
+        assert_eq!(CASES.len(), 40);
     }
 
     #[test]

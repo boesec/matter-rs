@@ -3,15 +3,19 @@
 //! [`TestImage`] builds a small image file in memory, right or wrong in the way a test asks
 //! for. [`PatternImage`] is a source of any size that holds nothing: its payload is computed
 //! where it is read, so a test can show that a large image is not kept in memory, and it
-//! counts how it was read.
+//! counts how it was read. [`SharedSink`] is where a test has a node put the image it
+//! fetches.
 
+use std::string::String;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::vec::Vec;
 
 use sha2::{Digest as _, Sha256};
 
 use crate::engine::BoxFuture;
 use crate::id::{ProductId, VendorId};
+use crate::self_update::{ImageSink, ImageWriteError};
 use crate::update::{DigestAlgorithm, ImageHeader, ImageReadError, ImageSource};
 
 /// The SHA-256 digest of `bytes`: what the fake engine and the test images compute digests
@@ -306,5 +310,61 @@ mod tests {
         assert_eq!(image.longest_read(), 777);
         assert_eq!(image.highest_offset(), image.size());
         assert!(image.reads() > 10);
+    }
+}
+
+/// A sink that keeps what it is given where a test can look at it, and fails on request.
+#[derive(Debug, Clone, Default)]
+pub struct SharedSink {
+    inner: Arc<Mutex<SinkInner>>,
+}
+
+#[derive(Debug, Default)]
+struct SinkInner {
+    bytes: Vec<u8>,
+    fails_after: Option<usize>,
+}
+
+impl SharedSink {
+    /// An empty sink.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A sink that takes `bytes` bytes and fails on the piece that would bring more.
+    #[must_use]
+    pub fn failing_after(bytes: usize) -> Self {
+        let sink = Self::default();
+        sink.lock().fails_after = Some(bytes);
+        sink
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SinkInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the sink was given so far.
+    #[must_use]
+    pub fn bytes(&self) -> Vec<u8> {
+        self.lock().bytes.clone()
+    }
+}
+
+impl ImageSink for SharedSink {
+    fn write<'a>(&'a mut self, piece: &'a [u8]) -> BoxFuture<'a, Result<(), ImageWriteError>> {
+        let mut inner = self.lock();
+        let result = if inner
+            .fails_after
+            .is_some_and(|limit| inner.bytes.len() + piece.len() > limit)
+        {
+            Err(ImageWriteError(String::from(
+                "no space left in the sink of the test",
+            )))
+        } else {
+            inner.bytes.extend_from_slice(piece);
+            Ok(())
+        };
+        Box::pin(core::future::ready(result))
     }
 }

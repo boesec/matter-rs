@@ -6,15 +6,16 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use matter_rs_engine::contract::{
-    AdvertisingFixture, AirUnderTest, CASES, EngineUnderTest, HostWifiFixture,
-    WifiCommissionerUnderTest,
+    AdvertisingFixture, AirUnderTest, CASES, EngineUnderTest, HostWifiFixture, ProviderUnderTest,
+    SelfUpdateFixture, WifiCommissionerUnderTest,
 };
-use matter_rs_engine::testing::{FakeEngine, FakeHost};
+use matter_rs_engine::testing::{FakeEngine, FakeHost, FakeProvider};
 use matter_rs_engine::{
     Attestation, AttributeId, AttributeValue, BluetoothFault, BoxFuture, Capabilities, ClusterId,
     CommissioningState, Correlation, EndpointDescription, EndpointId, Engine, Error, Event,
-    EventId, FabricIndex, FabricInfo, NetworkConfig, NodeIdentity, NodeRole, PairingInfo, Response,
-    Running, Storage, Value, WifiCredentials, Window,
+    EventId, FabricIndex, FabricInfo, NetworkConfig, NodeId, NodeIdentity, NodeRole, PairingInfo,
+    RequestorState, Response, Running, Storage, UpdateProvider, Value, VendorId, WifiCredentials,
+    Window,
 };
 
 /// The fake engine as the suite sees it; it keeps the engine it handed out last so that
@@ -73,6 +74,73 @@ impl EngineUnderTest for FakeUnderTest {
             air: Box::new(FakeAir(fake.clone())),
             commissioner: Box::new(FakeCommissioner(fake)),
         })
+    }
+
+    fn self_update(&self) -> Option<SelfUpdateFixture> {
+        let fake = FakeEngine::new().taking_updates();
+        Some(SelfUpdateFixture {
+            engine: Box::new(fake.clone()),
+            provider: Box::new(FakeProviderNode(fake)),
+            patience: std::time::Duration::from_secs(10),
+        })
+    }
+}
+
+/// The provider of a fake engine: an administrator of fabric 1 with a script.
+struct FakeProviderNode(FakeEngine);
+
+impl FakeProviderNode {
+    const IT: UpdateProvider = UpdateProvider {
+        fabric: FabricIndex::new(1),
+        node: NodeId::new(0x0000_0000_0001_B669),
+        endpoint: EndpointId::new(0),
+    };
+}
+
+impl ProviderUnderTest for FakeProviderNode {
+    fn join(&self, _node: &dyn Running) -> UpdateProvider {
+        self.0
+            .add_fabric(FabricInfo {
+                index: Self::IT.fabric,
+                fabric_id: 0x0000_0000_0000_00FA,
+                node_id: 0x0000_0000_0000_0042,
+                vendor_id: VendorId::new(0xFFF1),
+                label: String::from("provider"),
+            })
+            .expect("the fake node joins the fabric of the provider");
+        Self::IT
+    }
+
+    fn become_default(&self) {
+        self.0
+            .write_default_provider(Self::IT.fabric, Some(Self::IT))
+            .expect("the fake node takes its default provider");
+    }
+
+    fn offer(&self, image: Vec<u8>) {
+        self.0
+            .set_provider(Self::IT, FakeProvider::offering(image))
+            .expect("the provider is on the fabric of the fake node");
+        self.0
+            .announce_provider(Self::IT)
+            .expect("the fake node hears the announcement");
+    }
+
+    fn withdraw(&self) {
+        self.0
+            .set_provider(Self::IT, FakeProvider::empty())
+            .expect("the provider is on the fabric of the fake node");
+    }
+
+    fn saw_applied(&self, _patience: std::time::Duration) -> Option<u32> {
+        self.0
+            .applied_updates()
+            .last()
+            .map(|applied| applied.version)
+    }
+
+    fn node_state(&self) -> Option<RequestorState> {
+        self.0.update_state()
     }
 }
 
@@ -198,6 +266,10 @@ fn every_case_is_in_the_table() {
         "a_host_with_a_network_is_offered_no_wifi",
         "a_host_without_a_network_is_given_a_wifi",
         "a_wifi_that_cannot_be_joined_leaves_the_host_as_it_was",
+        "self_update_is_off_unless_asked_for",
+        "self_update_providers_belong_to_their_fabric",
+        "self_update_fetches_and_applies_an_offered_image",
+        "self_update_refuses_what_was_not_offered",
     ] {
         assert!(names.contains(&expected), "case {expected} is missing");
     }

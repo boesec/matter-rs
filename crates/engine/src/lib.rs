@@ -196,12 +196,12 @@ pub mod host_wifi;
 mod id;
 mod identity;
 mod secret;
+#[cfg(feature = "self-update")]
+pub mod self_update;
 mod status;
 mod storage;
 #[cfg(feature = "testing")]
 pub mod testing;
-#[cfg(feature = "self-update")]
-pub mod self_update;
 #[cfg(any(feature = "controller", feature = "self-update"))]
 pub mod update;
 mod value;
@@ -231,12 +231,12 @@ pub use host_wifi::{
     HostWifi, HostWifiSetup, HostWifiState, JoinedWifi, MAX_SSID_LEN, MAX_WIFI_SECRET_LEN,
     WifiBand, WifiCredentials, WifiFault, WifiLimits, WifiNetwork, WifiSecurity,
 };
+#[cfg(any(feature = "controller", feature = "self-update"))]
+pub use id::NodeId;
 pub use id::{
     AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, ProductId,
     ROOT_ENDPOINT, VendorId,
 };
-#[cfg(any(feature = "controller", feature = "self-update"))]
-pub use id::NodeId;
 #[cfg(feature = "controller")]
 pub use id::{GroupId, SubscriptionId};
 pub use identity::{
@@ -246,20 +246,16 @@ pub use identity::{
     SetupCredentials, is_valid_passcode,
 };
 pub use secret::{REDACTED, Secret};
+#[cfg(feature = "self-update")]
+pub use self_update::{
+    AppliedUpdate, ApplyAnswer, FetchEnd, ImageCheck, ImageSink, ImageWriteError, ProviderAnswer,
+    Released, SelfUpdate, StateReason, UpdateOffer, UpdateProvider,
+};
 pub use status::Status;
 #[cfg(feature = "std")]
 pub use storage::{DirectoryStorage, MemoryStorage};
 pub use storage::{Storage, StorageError};
-#[cfg(feature = "self-update")]
-pub use self_update::{
-    AppliedUpdate, ApplyAnswer, FetchEnd, ImageCheck, ImageSink, ImageWriteError, ProviderAnswer,
-    Released,
-    SelfUpdate, StateReason, UpdateOffer, UpdateProvider,
-};
-#[cfg(all(
-    any(feature = "controller", feature = "self-update"),
-    feature = "std"
-))]
+#[cfg(all(any(feature = "controller", feature = "self-update"), feature = "std"))]
 pub use update::FileImage;
 #[cfg(any(feature = "controller", feature = "self-update"))]
 pub use update::{

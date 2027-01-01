@@ -586,9 +586,7 @@ mod tests {
             ("not-newer", image(RUNS - 1).build(), RUNS - 1),
             (
                 "not-applicable",
-                image(RUNS + 1)
-                    .applicable_to(Some(RUNS + 1), None)
-                    .build(),
+                image(RUNS + 1).applicable_to(Some(RUNS + 1), None).build(),
                 RUNS + 1,
             ),
             (
