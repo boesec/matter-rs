@@ -8,14 +8,20 @@ from pathlib import Path
 import pytest
 
 from harness.process import HarnessError
-from harness.selfupdate import NEXT_VERSION, THIS_VERSION, HelperStandIn, software_version
+from harness.selfupdate import NEXT_VERSION, REFUSED_VERSION, THIS_VERSION, HelperStandIn, software_version
 
 
 def test_versions_have_the_numbers_of_the_releases() -> None:
-    assert software_version(THIS_VERSION) == 1
+    assert software_version("0.0.0") == 1
     assert software_version("0.5.0") == 5_001
     assert software_version(NEXT_VERSION) == 1_000_001
     assert software_version("1.2.3") == 1_002_004
+
+
+def test_the_versions_of_the_scenarios_are_in_order() -> None:
+    """A release that reaches one of them needs later ones here and in the workflow."""
+    this, refused, following = map(software_version, (THIS_VERSION, REFUSED_VERSION, NEXT_VERSION))
+    assert this < refused < following
 
 
 def test_the_stand_in_takes_an_image_and_says_how_it_ended(tmp_path: Path) -> None:

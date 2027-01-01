@@ -25,6 +25,7 @@ import os
 import platform
 import subprocess
 import time
+import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -44,8 +45,17 @@ from harness.servicedut import (
 )
 
 FEATURE = "self-update"
-# The version of this source, which is never released, and the one the scenarios install.
-THIS_VERSION = "0.0.0"
+
+
+def _workspace_version() -> str:
+    manifest = tomllib.loads((REPOSITORY_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    return manifest["workspace"]["package"]["version"]
+
+
+# The version of this source, which changes with every release; the one of the images that are
+# refused; and the one the scenarios install. Each has to be newer than the one before it.
+THIS_VERSION = _workspace_version()
+REFUSED_VERSION = "0.999.0"
 NEXT_VERSION = "1.0.0"
 # The product the service announces itself as, which its images are for.
 VENDOR_ID = 0xFFF1

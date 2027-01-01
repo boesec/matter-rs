@@ -50,6 +50,7 @@ from harness.redact import Redactor
 from harness.selfupdate import (
     NEXT_VERSION,
     PRODUCT_ID,
+    REFUSED_VERSION,
     THIS_VERSION,
     VENDOR_ID,
     ImageMaker,
@@ -72,8 +73,6 @@ LOCAL_PORT = 5598
 LOCAL_PROVIDER_PORT = 5599
 LOCAL_DISCRIMINATOR = 0x1E2
 REQUESTOR_CLUSTER = 0x002A
-# The version of the images that are refused: newer than what runs, older than the next one.
-REFUSED_VERSION = "0.5.0"
 COMMISSION_TIMEOUT = 180.0
 # A question, a transfer and the checks.
 UPDATE_TIMEOUT = 180.0
