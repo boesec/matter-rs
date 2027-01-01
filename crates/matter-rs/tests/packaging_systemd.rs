@@ -652,6 +652,11 @@ fn the_update_helper_runs_as_root_without_a_network_and_cannot_be_enabled() {
             ("Type", "oneshot"),
             ("ExecStart", "/usr/lib/matter-rs/matter-rs-update run"),
             ("TimeoutStartSec", "30min"),
+            // A helper that cannot do anything is tried again twice a minute, not as fast
+            // as the watch finds the image again.
+            ("Restart", "on-failure"),
+            ("RestartSec", "30"),
+            ("RestartPreventExitStatus", "1"),
             ("UMask", "0077"),
             ("NoNewPrivileges", "yes"),
             ("PrivateNetwork", "yes"),

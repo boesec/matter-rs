@@ -123,6 +123,8 @@ struct Machine {
     behaviour: BTreeMap<String, Behaviour>,
     ineligible: Option<Ineligible>,
     offer_refusal: Option<Refusal>,
+    /// The helper cannot remove an offer; the service takes it back at this time.
+    offer_taken_back: Option<Duration>,
     fields_version: Option<String>,
     free: u64,
     way_back_fails: bool,
@@ -162,6 +164,7 @@ impl Machine {
             behaviour: BTreeMap::new(),
             ineligible: None,
             offer_refusal: None,
+            offer_taken_back: None,
             fields_version: None,
             free: 10_000_000_000,
             way_back_fails: false,
@@ -426,10 +429,24 @@ impl System for Fake {
         Ok(Some(length))
     }
 
-    fn remove_offer(&mut self) {
+    fn remove_offer(&mut self) -> bool {
         let mut machine = self.0.borrow_mut();
         machine.step();
-        machine.offer = None;
+        if machine.offer_taken_back.is_none() {
+            machine.offer = None;
+        }
+        machine.offer.is_none()
+    }
+
+    fn offer_lies(&mut self) -> bool {
+        let mut machine = self.0.borrow_mut();
+        if machine
+            .offer_taken_back
+            .is_some_and(|at| machine.clock >= at)
+        {
+            machine.offer = None;
+        }
+        machine.offer.is_some()
     }
 
     fn staged(&mut self) -> io::Result<(Box<dyn Read>, u64)> {
@@ -765,6 +782,27 @@ fn without_offer_and_journal_nothing_happens_but_the_helper_lingers() {
         assert!(machine.installs.is_empty());
         assert_eq!(machine.slept, Duration::from_secs(3));
     });
+}
+
+/// A helper that can neither read nor remove an offer, as on a kernel without `openat2`,
+/// says so once and stays until the service has taken the offer back: its unit would start
+/// it again for as long as the offer lies there.
+#[test]
+fn an_offer_that_cannot_be_removed_is_waited_for_once() {
+    let refusal = || Refusal::new("helper failed", "this kernel has no openat2");
+    for (taken_back, waited) in [(40, 40), (100_000, 15 * 60)] {
+        let fake = Fake::with_offer(image(TO));
+        fake.set(|machine| {
+            machine.offer_refusal = Some(refusal());
+            machine.offer_taken_back = Some(Duration::from_secs(taken_back));
+        });
+        assert_eq!(fake.start_helper(), Some(Outcome::Refused(refusal())));
+        fake.get(|machine| {
+            assert_eq!(machine.status()["last"]["reason"], "helper failed");
+            assert!(machine.installs.is_empty());
+            assert_eq!(machine.slept, Duration::from_secs(waited));
+        });
+    }
 }
 
 // ---- never installed -------------------------------------------------------------------

@@ -17,6 +17,14 @@ ExecStart=/usr/lib/matter-rs/matter-rs-update run
 # An installation waits for the new version to start and to stay up, and for a busy package
 # manager.
 TimeoutStartSec=30min
+# matter-rs-update.path starts this unit again for as long as an image lies there. A helper
+# that cannot be started, or is killed or crashes, is therefore tried again at a pace that
+# wears nobody out and never trips the start limit, which would end the watch for good; it
+# stops by itself once there is nothing to do. 1 is the answer of a helper that looked and
+# found something a person has to repair.
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=1
 UMask=0077
 
 # Hardening. The helper needs root for the package manager and nothing of what follows.

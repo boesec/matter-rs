@@ -145,13 +145,19 @@ impl HelperStatus {
     }
 
     /// How an attempt for `version` ended that began at `since` (seconds since 1970) or
-    /// later; `None` while the file says nothing about one.
+    /// later; `None` while the file says nothing about one. A helper that refused an image
+    /// before it could tell its version names none: it is given one image at a time, so
+    /// that is this one too.
     pub(crate) fn ended(&self, version: &str, since: u64) -> Option<&Last> {
         if self.phase.is_some() {
             return None;
         }
         self.last.as_ref().filter(|last| {
-            last.to.as_deref() == Some(version) && last.at.is_some_and(|at| at >= since)
+            let it = match last.to.as_deref() {
+                Some(to) => to == version,
+                None => last.result.as_deref() == Some("refused"),
+            };
+            it && last.at.is_some_and(|at| at >= since)
         })
     }
 
@@ -385,6 +391,16 @@ mod tests {
             "an older attempt"
         );
         assert!(status.ended("1.2.5", 0).is_none(), "another version");
+        // A helper that could not read the image, or does not know its key, names no version.
+        let last = status.last.as_mut().unwrap();
+        last.to = None;
+        assert!(status.ended("1.2.4", 0).is_none(), "only a refusal may");
+        status.last.as_mut().unwrap().result = Some("refused".into());
+        assert!(status.ended("1.2.4", 1_798_761_600).is_some());
+        assert!(
+            status.ended("1.2.4", 1_798_761_601).is_none(),
+            "a refusal of the image before"
+        );
         status.last.as_mut().unwrap().at = None;
         assert!(status.ended("1.2.4", 0).is_none(), "nobody knows when");
     }

@@ -86,7 +86,13 @@ impl System for Machine {
         Ok(Some(self.offer.len() as u64))
     }
 
-    fn remove_offer(&mut self) {}
+    fn remove_offer(&mut self) -> bool {
+        true
+    }
+
+    fn offer_lies(&mut self) -> bool {
+        false
+    }
 
     fn staged(&mut self) -> io::Result<(Box<dyn Read>, u64)> {
         Ok((Box::new(Cursor::new(self.offer.clone())), self.offer.len() as u64))

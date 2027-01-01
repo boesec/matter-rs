@@ -10,6 +10,9 @@ use crate::{Helper, Ineligible, Outcome, Status, System, Timing, run, tools};
 /// The unit that starts the helper when the service has put an offer down.
 const PATH_UNIT: &str = "matter-rs-update.path";
 
+/// The unit that runs the helper.
+const SERVICE_UNIT: &str = "matter-rs-update.service";
+
 /// What a program built from this crate is: which keys it trusts and how long it waits. A
 /// release is [`Build::release`], and nothing read at run time changes any of it.
 #[derive(Debug, Clone, Copy)]
@@ -208,9 +211,27 @@ fn enable(helper: &Helper<'_>) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Whether the unit of the helper waits to start it again after a failure.
+fn starts_again_later() -> bool {
+    Command::new("/usr/bin/systemctl")
+        .args(["show", "--property=SubState", "--value", SERVICE_UNIT])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.stdout.trim_ascii() == b"auto-restart")
+}
+
 fn disable(helper: &Helper<'_>) -> ExitCode {
-    let disabled = systemctl(&["disable", "--now", PATH_UNIT]);
     let mut system = RealSystem::new(Layout::system());
+    // The watch first and by itself: disabling reloads the units, and a watch that runs
+    // would use the occasion to start the helper for the offer that lies there.
+    systemctl(&["stop", PATH_UNIT]);
+    // A helper that failed would be started once more, for an offer nobody wants any more.
+    // An update it is in the middle of still goes to its end.
+    if matches!(system.read_journal(), Ok(None)) && starts_again_later() {
+        systemctl(&["stop", SERVICE_UNIT]);
+    }
+    let disabled = systemctl(&["disable", "--now", PATH_UNIT]);
     let mut status = idle_status(&mut system, helper);
     status.enabled = path_unit_enabled();
     system.write_status(&status.to_json());

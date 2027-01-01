@@ -563,11 +563,19 @@ impl System for RealSystem {
         }
     }
 
-    fn remove_offer(&mut self) {
+    fn remove_offer(&mut self) -> bool {
         // A link in place of the directory was removed when it was found.
         if let Ok(Some(offers)) = self.offers() {
             offers.remove(OFFER);
         }
+        !self.offer_lies()
+    }
+
+    fn offer_lies(&mut self) -> bool {
+        // By its path: nothing is opened, and who changes the way there changes only how
+        // long the helper waits.
+        let offer = self.layout.state.join(self.layout.offers).join(OFFER);
+        fs::symlink_metadata(offer).is_ok()
     }
 
     fn staged(&mut self) -> io::Result<(Box<dyn Read>, u64)> {

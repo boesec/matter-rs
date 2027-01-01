@@ -164,8 +164,11 @@ pub trait System {
     fn stage_offer(&mut self) -> Result<Option<u64>, Refusal>;
 
     /// Removes whatever has the name of an offer, so that the helper is not started for it
-    /// again.
-    fn remove_offer(&mut self);
+    /// again. Whether nothing has that name any more.
+    fn remove_offer(&mut self) -> bool;
+
+    /// Whether anything has the name of an offer, whatever it is.
+    fn offer_lies(&mut self) -> bool;
 
     /// The copy of the offer, from its first byte, and its length.
     ///

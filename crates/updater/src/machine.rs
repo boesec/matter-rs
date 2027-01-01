@@ -69,6 +69,10 @@ pub struct Timing {
     /// starts it again while an offer exists; an offer that is refused at once, again and
     /// again, would otherwise trip its start limit.
     pub linger: Duration,
+    /// How long it waits for the service to take an offer back that it refused and cannot
+    /// remove. The service does so once it has read the refusal, and after ten minutes in
+    /// any case.
+    pub leftover: Duration,
 }
 
 impl Default for Timing {
@@ -80,6 +84,7 @@ impl Default for Timing {
             busy_retry: Duration::from_secs(15),
             busy_limit: Duration::from_secs(600),
             linger: Duration::from_secs(3),
+            leftover: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -832,9 +837,25 @@ impl<S: System> Run<'_, S> {
     /// again, and a power loss in between must not leave the refusal untold.
     fn refuse_offer(&mut self, refusal: Refusal, to: Option<String>) -> Outcome {
         let outcome = self.refused(refusal, to);
-        self.system.remove_offer();
+        let removed = self.system.remove_offer();
         self.system.clear_work();
+        if !removed {
+            self.wait_for_the_service();
+        }
         outcome
+    }
+
+    /// Waits until an offer that was refused and is still there is taken back. The unit
+    /// starts the helper for as long as one lies there: a helper that cannot even remove it
+    /// would be started for it over and over.
+    fn wait_for_the_service(&mut self) {
+        self.system
+            .log("the offer cannot be removed; waiting for the service to take it back");
+        let Timing { poll, leftover, .. } = self.helper.timing;
+        let until = self.system.now().saturating_add(leftover);
+        while self.system.offer_lies() && self.system.now() < until {
+            self.system.sleep(poll);
+        }
     }
 
     /// Gives an update up before anything was installed. The status is written first, for

@@ -219,6 +219,35 @@ timing() {
         >/etc/matter-rs-update-test.env"
 }
 
+# unit_addition NAME [LINE...]: an addition to the unit of the helper; without lines it is
+# taken away again.
+unit_addition() {
+    local file="/etc/systemd/system/matter-rs-update.service.d/$1.conf"
+    shift
+    if [ $# -gt 0 ]; then
+        in_c sh -c 'file="$1"; shift; printf "%s\n" "$@" >"$file"' sh "$file" "$@"
+    else
+        in_c rm -f "$file"
+    fi
+    in_c systemctl daemon-reload
+}
+
+# starts: how often the unit of the helper was started since the machine came up.
+starts() {
+    in_c journalctl -b -u matter-rs-update.service -o cat --no-pager \
+        | grep -c '^Starting matter-rs-update.service' || true
+}
+
+# idle: until the unit of the helper does nothing and waits for nothing.
+idle() {
+    for _ in $(seq 1 60); do
+        [ "$(in_c systemctl show -p ActiveState --value matter-rs-update.service)" = inactive ] \
+            && return 0
+        sleep 1
+    done
+    fail "the unit of the helper does not come to rest"
+}
+
 # hold_lock SECONDS: another program holds the lock of the package manager.
 hold_lock() {
     # shellcheck disable=SC2016 # a Perl program, with the seconds put in
@@ -377,6 +406,9 @@ say "== the helper stopped while the new program checks the configuration"
 preflight_units() {
     in_c systemctl list-units --no-legend --plain 'matter-rs-update-preflight-*' | awk '{print $1}'
 }
+# A helper that was killed is started again after a while; here soon enough to find the unit
+# of the first check, which takes 20 seconds.
+unit_addition soon '[Service]' RestartSec=2
 release 1.2.0 slowcheck
 offer 1.2.0.ota
 for _ in $(seq 1 60); do
@@ -386,7 +418,7 @@ done
 first="$(preflight_units)"
 [ -n "$first" ] || fail "the pre-flight never ran"
 in_c systemctl kill --signal=KILL matter-rs-update.service
-# The helper is started again at once, while the unit of the first check still runs.
+# The helper is started again while the unit of the first check still runs.
 for _ in $(seq 1 30); do
     [ "$(preflight_units | grep -cv "^$first\$" || true)" -ge 1 ] && break
     sleep 0.5
@@ -396,7 +428,55 @@ preflight_units | grep "^$first\$" >/dev/null || fail "the first check ended too
 wait_done
 expect installed "" 1.2.0
 current=1.2.0
+unit_addition soon
 say "ok: helper killed during the pre-flight -> installed 1.2.0"
+
+# ---- a helper that cannot take the offer -----------------------------------------------
+
+say "== a helper that cannot take the offer"
+release 1.3.0 good
+
+# No openat2, as on an old kernel: this restriction of systemd takes the call away. The
+# helper can then neither read nor remove the offer.
+unit_addition nosys '[Service]' RestrictSUIDSGID=yes
+before="$(starts)"
+offer 1.3.0.ota
+for _ in $(seq 1 30); do
+    [ "$(field result)" = refused ] && break
+    sleep 1
+done
+[ "$(field result)/$(field reason)" = "refused/helper failed" ] \
+    || fail "the helper does not say that it failed: $(field result)/$(field reason)"
+sleep 20
+in_c test -e "$drop/offer.ota" || fail "the offer is gone: this test shows nothing"
+[ "$(starts)" -eq $((before + 1)) ] || fail "started $(($(starts) - before)) times for one offer"
+# The service reads the refusal and takes the offer back.
+as_service rm "$drop/offer.ota"
+idle
+healthy "$current"
+unit_addition nosys
+say "ok: no openat2 -> refused once, started once in 20 seconds"
+
+# No helper that can be started at all: nobody reads anything.
+in_c mv /usr/lib/matter-rs/matter-rs-update /usr/lib/matter-rs/moved-away
+before="$(starts)"
+offer 1.3.0.ota
+sleep 40
+tries=$(($(starts) - before))
+{ [ "$tries" -ge 1 ] && [ "$tries" -le 2 ]; } || fail "started $tries times in 40 seconds"
+in_c systemctl -q is-active matter-rs-update.path || fail "the watch for offers has ended"
+# Switched off while its unit waits to try again: the offer is left alone.
+in_c mv /usr/lib/matter-rs/moved-away /usr/lib/matter-rs/matter-rs-update
+in_c /usr/lib/matter-rs/matter-rs-update disable >/dev/null
+[ "$(in_c systemctl show -p ActiveState --value matter-rs-update.service)" != activating ] \
+    || fail "switched off, the helper is still to be started"
+# Switched on again it takes the offer that still lies there.
+in_c rm -f "$home/status.json"
+in_c /usr/lib/matter-rs/matter-rs-update enable >/dev/null
+wait_done
+expect installed "" 1.3.0
+current=1.3.0
+say "ok: a helper that cannot be started -> $tries starts in 40 seconds, then installed 1.3.0"
 
 # ---- a busy package manager ------------------------------------------------------------
 
