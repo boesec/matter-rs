@@ -82,6 +82,10 @@ standard input and output, one JSON object per line.
 [`examples/process-adapter/lamp.py`](examples/process-adapter/lamp.py) is a complete adapter in
 Python without dependencies.
 
+To add Matter to a gateway or another system of your own, start with
+[`doc/integration.md`](doc/integration.md): your system exchanges events over MQTT, matter-rs does
+the rest.
+
 The engine facade, the adapter contract and the bridge role also build without the standard
 library. That `no_std` tier is checked against a bare-metal target, which rustup installs with the
 pinned toolchain:
