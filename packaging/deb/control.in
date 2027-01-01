@@ -17,3 +17,7 @@ Description: Matter bridge and controller service
  The package registers a systemd unit and generates a starter configuration
  in /etc/matter-rs/config.toml on first install. The unit is enabled but not
  started: edit the configuration, then run "systemctl start matter-rs".
+ .
+ It also carries a helper that installs a signed newer release the service
+ was given over Matter. That is off until "matter-rs-update enable" is run
+ as root and the configuration switches it on.

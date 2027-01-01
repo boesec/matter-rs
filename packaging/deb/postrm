@@ -2,6 +2,8 @@
 # A removal keeps the unit enabled or disabled as the administrator left it, so that a reinstall
 # finds it that way. Purge disables it and removes the service user and group, but keeps
 # /var/lib/matter-rs (fabrics, keys) and /etc/matter-rs: a package manager must not throw those away.
+# The directory of the update helper (/var/lib/matter-rs-update: its status, its list of
+# versions that failed) holds nothing of the kind and goes with a purge.
 set -e
 
 case "$1" in
@@ -16,6 +18,9 @@ case "$1" in
         fi
         # The unit file is gone by now, so the link is not left to systemctl alone.
         rm -f /etc/systemd/system/multi-user.target.wants/matter-rs.service
+        rm -f /etc/systemd/system/paths.target.wants/matter-rs-update.path
+        # Only root can write here, so nothing in it is somebody else's link.
+        rm -rf /var/lib/matter-rs-update
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload || true
         fi

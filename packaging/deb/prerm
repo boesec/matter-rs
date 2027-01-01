@@ -1,6 +1,32 @@
 #!/bin/sh
 # Stops the service before its binary goes away (removal only; an upgrade restarts it in postinst).
+#
+# A removal also switches updates of matter-rs off: the unit that starts the update helper is
+# stopped and disabled, and what the helper said about itself is removed, so that a later
+# installation takes no updates until root says `matter-rs-update enable` again. While the
+# helper is in the middle of an installation the package is not removed: the helper would put
+# the version before back a moment later.
+#
+# An upgrade touches none of that, and the unit of the helper itself (matter-rs-update.service)
+# is never stopped or restarted by any of these scripts: the helper is what runs them.
 set -e
+
+case "$1" in
+    remove)
+        if [ -e /var/lib/matter-rs-update/journal ]; then
+            echo "matter-rs: an update of matter-rs is being installed right now." >&2
+            echo "Try again in a few minutes; 'matter-rs-update status' shows how far it is." >&2
+            exit 1
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl stop matter-rs-update.path || true
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl disable matter-rs-update.path >/dev/null 2>&1 || true
+        fi
+        rm -f /var/lib/matter-rs-update/status.json
+        ;;
+esac
 
 case "$1" in
     remove|deconfigure)

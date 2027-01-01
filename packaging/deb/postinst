@@ -5,6 +5,12 @@
 # that the service can save its configuration.
 # Enables the unit on first install (also the first one after a purge) but does not start it: the
 # configuration is to be edited first. A reinstall after a removal leaves it enabled or disabled.
+#
+# The units of the update helper (matter-rs-update.path, matter-rs-update.service) are never
+# enabled, started, stopped or restarted here: updates stay off until root says
+# `matter-rs-update enable`, and during an update it is the helper that runs this script.
+# Nothing is created below /var/lib/matter-rs either: that directory belongs to the service
+# user, and root does not follow what that user may have put there.
 set -e
 
 case "$1" in

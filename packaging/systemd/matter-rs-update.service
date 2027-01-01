@@ -1,0 +1,51 @@
+# systemd unit of the update helper of matter-rs. It is started by matter-rs-update.path and
+# never enabled or started by hand. The helper runs as root, because it installs a package;
+# the service (matter-rs.service) keeps running as its own user and has no right to change its
+# program. What the helper does with a file it is given, and whom it trusts, is in
+# doc/self-update.md.
+#
+# The maintainer scripts of the package never stop or restart this unit: the helper is what
+# runs the package manager, and it must outlive the restart of the service it installs.
+
+[Unit]
+Description=matter-rs update helper
+Documentation=https://github.com/boesec/matter-rs/blob/master/doc/self-update.md
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/matter-rs/matter-rs-update run
+# An installation waits for the new version to start and to stay up, and for a busy package
+# manager.
+TimeoutStartSec=30min
+UMask=0077
+
+# Hardening. The helper needs root for the package manager and nothing of what follows.
+#
+# No network at all: the image was fetched by the service, and the helper only reads a file.
+# A Unix socket reaches systemd (to restart and to watch the service) and the system bus.
+NoNewPrivileges=yes
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+# ProtectSystem cannot be set: the package manager writes to /usr, /etc and /var/lib/dpkg.
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# What the package manager and the maintainer scripts need to write files of other users and
+# to set their owners, and what the helper needs to read a file of the service user. No
+# CAP_SYS_ADMIN, no CAP_NET_ADMIN, no CAP_SETUID: the new program is checked as the service
+# user by a unit of its own, which systemd starts, not the helper.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_KILL

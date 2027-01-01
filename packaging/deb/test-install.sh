@@ -8,7 +8,10 @@
 # the calls to wpa_supplicant the policy of the package names and no others, and nobody else
 # any, that the package leaves the settings of BlueZ alone while `matter-rs bluetooth` makes them
 # and takes them back, that a devices file `matter-rs mqtt import-z2m` creates as root can be read
-# by the service user and not by others, and the install, upgrade, remove and purge behaviour.
+# by the service user and not by others, that the update helper is installed and switched off
+# (no unit enabled, nothing created for it, no right given to it or to the service), that an
+# upgrade from a package with the unit below /lib keeps the unit, and the install, upgrade,
+# remove and purge behaviour.
 # Runs the same way in CI and locally, from a checkout: it takes a device list from the tests.
 #
 # Usage: packaging/deb/test-install.sh DEB [IMAGE]
@@ -58,7 +61,7 @@ cfg=/etc/matter-rs/config.toml
 [ "$(stat -c '%a %U %G' /etc/matter-rs)" = "750 root matter-rs" ] || fail "config dir mode/owner"
 matter-rs validate "$cfg" || fail "generated configuration does not validate"
 enabled || fail "unit is not enabled"
-systemd-analyze verify /lib/systemd/system/matter-rs.service || fail "unit does not verify"
+systemd-analyze verify /usr/lib/systemd/system/matter-rs.service || fail "unit does not verify"
 if systemctl is-active --quiet matter-rs 2>/dev/null; then fail "unit must not be started"; fi
 dpkg-query -W -f='${Conffiles}' matter-rs | grep -q . && fail "package has conffiles"
 
@@ -66,9 +69,54 @@ step "the package contains the controller, Bluetooth and lent radios"
 features="$(matter-rs features)"
 echo "$features"
 for feature in role-bridge role-controller ble host-wifi ble-proxy mgmt-api adapter-mqtt mqtt-tls \
-    thread thread-radio; do
+    thread thread-radio self-update; do
     grep -qx "$feature" <<<"$features" || fail "the binary has no feature $feature"
 done
+
+step "the update helper is installed and switched off"
+helper=/usr/lib/matter-rs/matter-rs-update
+[ "$(stat -c '%a %U %G' "$helper")" = "755 root root" ] || fail "the update helper: $(stat -c '%a %U %G' "$helper")"
+[ "$(command -v matter-rs-update)" = /usr/sbin/matter-rs-update ] || fail "matter-rs-update is not on the path of root"
+matter-rs-update --version | tee /tmp/helper-version
+grep -qx "matter-rs-update $(matter-rs --version | cut -d' ' -f2)" /tmp/helper-version ||
+    fail "the update helper is not the program of this release"
+for unit in matter-rs-update.path matter-rs-update.service; do
+    systemd-analyze verify "/usr/lib/systemd/system/$unit" || fail "$unit does not verify"
+done
+[ "$(systemctl is-enabled matter-rs-update.path 2>/dev/null)" = disabled ] ||
+    fail "the unit that starts the update helper is not disabled after the installation"
+case "$(systemctl is-enabled matter-rs-update.service 2>/dev/null)" in
+    static) ;;
+    *) fail "the unit of the update helper can be enabled" ;;
+esac
+# Nothing was made for it: its directory comes with its first run, the directory of the images
+# with the service, and neither with the package.
+[ ! -e /var/lib/matter-rs-update ] || fail "the installation made the directory of the update helper"
+[ ! -e /var/lib/matter-rs/self-update ] || fail "the installation made the directory of the update images"
+# No right for it anywhere: no program of the package has a bit that gives root's rights, and
+# there are no rules for sudo.
+special="$(dpkg -L matter-rs | while read -r path; do [ -f "$path" ] && find "$path" -perm /7000; done)"
+[ -z "$special" ] || fail "files with a setuid, setgid or sticky bit: $special"
+[ -z "$(find /etc/sudoers /etc/sudoers.d -newer /pkg/matter-rs.deb 2>/dev/null)" ] || fail "the package changed the rules of sudo"
+# Nobody but root switches updates on, and on a machine that systemd does not run (this
+# container) it says why it cannot.
+if runuser -u nobody -- matter-rs-update enable >/tmp/enable.log 2>&1; then fail "nobody switched updates on"; fi
+grep -q "this needs root" /tmp/enable.log || { cat /tmp/enable.log >&2; fail "no reason for nobody"; }
+[ ! -e /var/lib/matter-rs-update ] || fail "the update helper wrote something for nobody"
+if matter-rs-update enable >/tmp/enable.log 2>&1; then fail "updates were switched on without systemd"; fi
+grep -q "this installation takes no updates" /tmp/enable.log || { cat /tmp/enable.log >&2; fail "no reason from enable"; }
+[ "$(systemctl is-enabled matter-rs-update.path 2>/dev/null)" = disabled ] ||
+    fail "a refused 'enable' enabled the unit"
+[ "$(stat -c '%a %U' /var/lib/matter-rs-update)" = "711 root" ] || fail "the mode of the helper's directory"
+[ "$(stat -c '%a %U' /var/lib/matter-rs-update/status.json)" = "644 root" ] || fail "the mode of the status file"
+runuser -u matter-rs -- cat /var/lib/matter-rs-update/status.json >/tmp/helper-status.json ||
+    fail "the service user cannot read the status of the update helper"
+grep -q '"ready":false' /tmp/helper-status.json || fail "the update helper says it is ready"
+grep -q '"enabled":false' /tmp/helper-status.json || fail "the update helper says it is switched on"
+grep -q '"test_build":false' /tmp/helper-status.json || fail "the update helper is a program for tests"
+grep -q '"offers":"/var/lib/matter-rs/self-update"' /tmp/helper-status.json ||
+    fail "the update helper does not say where it takes images from"
+rm -rf /var/lib/matter-rs-update
 
 step "matter-rs bluetooth makes the settings of BlueZ when it is run, and takes them back"
 cp -p "$bluez_conf" /tmp/main.conf
@@ -93,8 +141,9 @@ depends="$(dpkg-query -W -f='${Depends}|${Recommends}|${Pre-Depends}' matter-rs)
 if dpkg-query -W -f='${db:Status-Status}' matter-rs-otbr 2>/dev/null | grep -qx installed; then
     fail "installing matter-rs installed the agent's package"
 fi
-units="$(dpkg -L matter-rs | grep -E '\.(service|socket|timer|path)$')"
-[ "$units" = /lib/systemd/system/matter-rs.service ] || fail "the package has other units: $units"
+units="$(dpkg -L matter-rs | grep -E '\.(service|socket|timer|path)$' | sort | tr '\n' ' ')"
+[ "$units" = "/usr/lib/systemd/system/matter-rs-update.path /usr/lib/systemd/system/matter-rs-update.service /usr/lib/systemd/system/matter-rs.service " ] ||
+    fail "the package has other units: $units"
 policies="$(dpkg -L matter-rs | grep '/dbus-1/.*\.conf$' | sort | tr '\n' ' ')"
 [ "$policies" = "/usr/share/dbus-1/system.d/matter-rs-bluetooth.conf /usr/share/dbus-1/system.d/matter-rs-wifi.conf " ] ||
     fail "the package has other bus policies: $policies"
@@ -685,10 +734,64 @@ rm "$cfg"
 mv /root/config.toml.kept "$cfg"
 [ -z "$(find /etc -maxdepth 1 -name 'matter-rs.new.*')" ] || fail "staging directory left behind"
 
+step "an upgrade from a package with the unit below /lib keeps the unit"
+# Packages before this one had the unit of the service below /lib, which is a link to /usr/lib
+# here: the same file under another name. The package manager must not take the old name for
+# a file that is gone from the package and remove it.
+[ "$(readlink -f /lib)" = /usr/lib ] || fail "this image has no merged /usr; the test needs one"
+old="$(mktemp -d)"
+dpkg-deb -R /pkg/matter-rs.deb "$old/tree"
+mkdir -p "$old/tree/lib/systemd/system"
+mv "$old/tree/usr/lib/systemd/system/matter-rs.service" "$old/tree/lib/systemd/system/"
+rm -rf "$old/tree/usr/lib/systemd" "$old/tree/usr/lib/matter-rs" "$old/tree/usr/sbin"
+rmdir "$old/tree/usr/lib" 2>/dev/null || true
+sed -i 's/^Version: .*/Version: 0~before/' "$old/tree/DEBIAN/control"
+dpkg-deb --root-owner-group --build "$old/tree" "$old/matter-rs_before.deb" >/dev/null
+dpkg -i --force-downgrade "$old/matter-rs_before.deb" >/dev/null 2>&1
+[ "$(dpkg -L matter-rs | grep -E '\.(service|path)$')" = /lib/systemd/system/matter-rs.service ] ||
+    fail "the package of before is not installed as it was"
+[ -f /usr/lib/systemd/system/matter-rs.service ] || fail "the unit of the package of before is missing"
+[ ! -e /usr/lib/matter-rs/matter-rs-update ] || fail "the package of before has an update helper"
+enabled || fail "the unit is not enabled with the package of before"
+dpkg -i /pkg/matter-rs.deb >/dev/null
+[ -f /usr/lib/systemd/system/matter-rs.service ] || fail "the upgrade lost the unit of the service"
+cmp -s /usr/lib/systemd/system/matter-rs.service <(dpkg-deb --fsys-tarfile /pkg/matter-rs.deb |
+    tar -xO ./usr/lib/systemd/system/matter-rs.service) || fail "the unit is not the one of the new package"
+enabled || fail "the upgrade disabled the unit of the service"
+[ "$(systemctl is-enabled matter-rs-update.path 2>/dev/null)" = disabled ] ||
+    fail "an upgrade from a package without the update helper switched updates on"
+[ ! -e /var/lib/matter-rs-update ] || fail "the upgrade made the directory of the update helper"
+[ -z "$(dpkg --audit)" ] || fail "dpkg --audit: $(dpkg --audit)"
+rm -rf "$old"
+
+step "a removal switches updates off, and waits for an update that is being installed"
+# As after `matter-rs-update enable` on a machine with systemd: the unit enabled, and what the
+# helper said about itself.
+systemctl enable matter-rs-update.path >/dev/null 2>&1
+[ "$(systemctl is-enabled matter-rs-update.path 2>/dev/null)" = enabled ] || fail "the unit could not be enabled for this test"
+install -d -m 0711 /var/lib/matter-rs-update
+echo '{"enabled":true,"ready":true}' >/var/lib/matter-rs-update/status.json
+echo 1.2.3 >/var/lib/matter-rs-update/failed
+# An upgrade leaves all of that alone.
+dpkg -i /pkg/matter-rs.deb >/dev/null
+[ "$(systemctl is-enabled matter-rs-update.path 2>/dev/null)" = enabled ] || fail "an upgrade switched updates off"
+[ -f /var/lib/matter-rs-update/status.json ] || fail "an upgrade removed the status of the update helper"
+# The helper is in the middle of an installation: the package stays.
+: >/var/lib/matter-rs-update/journal
+if apt-get remove -y -qq matter-rs >/tmp/remove.log 2>&1; then fail "the package was removed during an update"; fi
+grep -q "an update of matter-rs is being installed" /tmp/remove.log || { cat /tmp/remove.log >&2; fail "no reason for the refused removal"; }
+[ -x /usr/bin/matter-rs ] || fail "the refused removal removed the binary"
+rm /var/lib/matter-rs-update/journal
+dpkg --configure -a >/dev/null
+[ "$(dpkg-query -W -f='${db:Status-Abbrev}' matter-rs)" = "ii " ] || fail "the package is not whole after the refused removal: $(dpkg-query -W -f='${db:Status-Abbrev}' matter-rs)"
+
 step "remove keeps state and configuration"
 mkdir -p /var/lib/matter-rs
 echo state >/var/lib/matter-rs/marker
 apt-get remove -y -qq matter-rs >/dev/null
+[ -z "$(find /etc/systemd/system -name 'matter-rs-update*')" ] || fail "the removal left updates switched on"
+[ ! -e /var/lib/matter-rs-update/status.json ] || fail "the removal left the status of the update helper"
+[ -f /var/lib/matter-rs-update/failed ] || fail "the removal threw away what the update helper remembers"
 [ ! -e /usr/bin/matter-rs ] || fail "binary still there after remove"
 [ ! -e /usr/share/polkit-1/rules.d/49-matter-rs-wifi.rules ] || fail "the polkit rule is still there after remove"
 [ ! -e /usr/share/dbus-1/system.d/matter-rs-wifi.conf ] || fail "the bus policy for wpa_supplicant is still there after remove"
@@ -701,6 +804,8 @@ apt-get install -y -qq /pkg/matter-rs.deb
 [ "$(stat -c '%a %U %G' /etc/matter-rs)" = "770 root matter-rs" ] ||
     fail "reinstall changed the config dir: $(stat -c '%a %U %G' /etc/matter-rs)"
 enabled || fail "the unit was enabled before the remove but is not after the reinstall"
+[ "$(systemctl is-enabled matter-rs-update.path 2>/dev/null)" = disabled ] ||
+    fail "updates are switched on after a removal and a reinstall"
 
 step "a unit the administrator disabled stays disabled over remove and reinstall"
 systemctl disable matter-rs.service >/dev/null 2>&1
@@ -736,6 +841,7 @@ bluez_untouched purge
 [ -f /var/lib/matter-rs/marker ] || fail "state gone after purge"
 if getent passwd matter-rs >/dev/null; then fail "user still exists after purge"; fi
 if getent group matter-rs >/dev/null; then fail "group still exists after purge"; fi
+[ ! -e /var/lib/matter-rs-update ] || fail "the directory of the update helper is left after the purge"
 
 step "reinstall after the purge with other user and group numbers"
 # The numbers are made to differ by creating the group and the user beforehand with other ones

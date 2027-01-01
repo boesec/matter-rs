@@ -1,0 +1,20 @@
+# systemd unit that starts the update helper of matter-rs: when the service has put an update
+# image where the helper takes it from, and while the helper has a journal, so that an
+# installation a power loss interrupted goes on at the next start of the machine.
+#
+# The package installs this unit and does not enable it. `sudo matter-rs-update enable`
+# switches updates on and `sudo matter-rs-update disable` off; see doc/self-update.md. The
+# two paths are fixed: the helper takes images from the state directory of the package and
+# from nowhere else, whatever the configuration of the service says.
+
+[Unit]
+Description=matter-rs update helper: watch for an update image
+Documentation=https://github.com/boesec/matter-rs/blob/master/doc/self-update.md
+
+[Path]
+PathExists=/var/lib/matter-rs/self-update/offer.ota
+PathExists=/var/lib/matter-rs-update/journal
+Unit=matter-rs-update.service
+
+[Install]
+WantedBy=paths.target

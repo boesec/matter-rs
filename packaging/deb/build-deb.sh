@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
-# Builds the .deb of a statically linked matter-rs binary from a staged tree with dpkg-deb.
+# Builds the .deb of a statically linked matter-rs binary and its update helper from a staged
+# tree with dpkg-deb.
 #
-# Usage: packaging/deb/build-deb.sh BINARY DEB_ARCH VERSION OUT_DIR
+# Usage: packaging/deb/build-deb.sh BINARY DEB_ARCH VERSION OUT_DIR HELPER
 #   DEB_ARCH  amd64 or arm64
-#   VERSION   the workspace version; a pre-release suffix "-rc1" becomes "~rc1" so that it sorts
-#             before the release
+#   VERSION   the workspace version, the one BINARY was built with: the update helper compares
+#             the version of the package with what the running service says it is. A
+#             pre-release suffix "-rc1" becomes "~rc1" so that it sorts before the release
+#   HELPER    the program matter-rs-update of the same build (package matter-rs-updater)
 # Writes OUT_DIR/matter-rs_<version>_<arch>.deb. Needs dpkg-deb (Debian, Ubuntu, or a container).
 set -euo pipefail
 
-binary="${1:?usage: build-deb.sh BINARY DEB_ARCH VERSION OUT_DIR}"
+binary="${1:?usage: build-deb.sh BINARY DEB_ARCH VERSION OUT_DIR HELPER}"
 arch="${2:?}"
 version="${3:?}"
 out="${4:?}"
+helper="${5:?usage: build-deb.sh BINARY DEB_ARCH VERSION OUT_DIR HELPER}"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
@@ -25,8 +29,23 @@ trap 'rm -rf "$stage"' EXIT
 chmod 0755 "$stage"
 
 install -D -m 0755 "$binary" "$stage/usr/bin/matter-rs"
+# The units are below /usr/lib, where they are on every system this package is for. (Earlier
+# packages had the unit of the service below /lib, which is a link to /usr/lib there: the same
+# file, under a name that is not its own.)
 install -D -m 0644 "$root/packaging/systemd/matter-rs.service" \
-    "$stage/lib/systemd/system/matter-rs.service"
+    "$stage/usr/lib/systemd/system/matter-rs.service"
+# The update helper: a program of root that installs a signed update image the service was
+# given (doc/self-update.md), the unit that runs it and the unit that starts it for an image.
+# Neither unit is enabled by the package: nothing of this runs until root says
+# `matter-rs-update enable`. The command on the path of root is a regular file, not a link:
+# the helper rebuilds the installed package from its files before an update, and takes
+# nothing but regular files for that.
+install -D -m 0755 "$helper" "$stage/usr/lib/matter-rs/matter-rs-update"
+install -D -m 0755 "$here/matter-rs-update" "$stage/usr/sbin/matter-rs-update"
+install -D -m 0644 "$root/packaging/systemd/matter-rs-update.service" \
+    "$stage/usr/lib/systemd/system/matter-rs-update.service"
+install -D -m 0644 "$root/packaging/systemd/matter-rs-update.path" \
+    "$stage/usr/lib/systemd/system/matter-rs-update.path"
 # The drop-in that allows saving the configuration is an example only, never installed below /etc.
 install -D -m 0644 "$root/packaging/systemd/config-write.conf.example" \
     "$stage/usr/share/doc/matter-rs/examples/config-write.conf.example"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# `matter-rs-update` on the path of root: the update helper of matter-rs, which the package
+# installs beside its other internals.
+exec /usr/lib/matter-rs/matter-rs-update "$@"
