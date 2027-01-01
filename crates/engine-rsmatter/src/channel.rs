@@ -31,10 +31,10 @@ struct ReplyInner<T> {
     waker: Option<Waker>,
     /// Whether the future was dropped: nobody waits for the reply any more. Only the
     /// controller's requests can wait long enough on the engine thread for that to matter.
-    #[cfg(feature = "controller")]
+    #[cfg(any(feature = "controller", feature = "self-update"))]
     abandoned: bool,
     /// The waker of the engine-side task that waits to learn that.
-    #[cfg(feature = "controller")]
+    #[cfg(any(feature = "controller", feature = "self-update"))]
     engine: Option<Waker>,
 }
 
@@ -45,9 +45,9 @@ impl<T> Reply<T> {
             value: None,
             closed: false,
             waker: None,
-            #[cfg(feature = "controller")]
+            #[cfg(any(feature = "controller", feature = "self-update"))]
             abandoned: false,
-            #[cfg(feature = "controller")]
+            #[cfg(any(feature = "controller", feature = "self-update"))]
             engine: None,
         }));
         (
@@ -72,7 +72,7 @@ impl<T> Reply<T> {
 
     /// Resolves when the waiting side has dropped its future: the request was given up, and
     /// work for it that has not begun need not begin.
-    #[cfg(feature = "controller")]
+    #[cfg(any(feature = "controller", feature = "self-update"))]
     pub(crate) fn abandoned(&self) -> impl Future<Output = ()> + '_ {
         std::future::poll_fn(move |cx| {
             let mut inner = lock(&self.inner);
@@ -118,7 +118,7 @@ impl<T> Future for ReplyFuture<T> {
     }
 }
 
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "controller", feature = "self-update"))]
 impl<T> Drop for ReplyFuture<T> {
     /// Tells the engine thread that nobody waits for the reply any more.
     fn drop(&mut self) {
@@ -167,6 +167,9 @@ pub(crate) enum Request {
     /// A request to the controller on this node.
     #[cfg(feature = "controller")]
     Controller(crate::controller::Command),
+    /// A request to the side of the node that takes updates of its own software.
+    #[cfg(feature = "self-update")]
+    SelfUpdate(crate::self_update::Command),
     /// The value a client would read, from the table; the in-process view of the tests.
     #[cfg(test)]
     Read {
@@ -208,6 +211,8 @@ impl Request {
             Self::HostWifi(reply) => reply.complete(Err(error)),
             #[cfg(feature = "controller")]
             Self::Controller(command) => command.fail(error),
+            #[cfg(feature = "self-update")]
+            Self::SelfUpdate(command) => command.fail(error),
             #[cfg(test)]
             Self::Read { reply, .. } => reply.complete(Err(error)),
             #[cfg(test)]

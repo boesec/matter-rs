@@ -1086,6 +1086,62 @@
 //! engine that takes updates with rs-matter's own OTA requestor (`controller::update_device`,
 //! test builds only); the interop harness runs an update against a matter.js device.
 //!
+//! # Updates of the node itself
+//!
+//! With the feature `self-update`, a node whose engine was told so
+//! (`RsMatterEngine::taking_updates`) is an OTA requestor: it takes updates of its own
+//! software from a provider on one of its fabrics (`Running::self_update`, module
+//! `self_update`). rs-matter has the OTA Software Update Requestor cluster with its registry
+//! of providers, the questions to a provider and the download over BDX; the engine joins
+//! them to the facade and decides nothing. When a provider is asked, whether an image is
+//! installed and how is the product's, and so is every check of what an image contains
+//! beyond the header of the Matter image file.
+//!
+//! - **Off means off.** A build without the feature contains nothing of it. In a build with
+//!   it, a node that was not told to take updates has the handler of the cluster in its
+//!   chain, because the chain is a type, and nothing else: its root endpoint lists neither
+//!   the cluster (`0x002A`) nor the device type (`0x0012`), a request for the cluster is
+//!   answered "unsupported cluster", the handler passes nothing on to rs-matter's, not even
+//!   the start of the node, so nothing is read from or written to the storage, and its job
+//!   never wakes. The tests read both lists of such a node over the wire.
+//! - **Switching.** rs-matter's requestor notes the version the node runs at every start
+//!   (`RUNNING_VERSION_KEY`); that record is how a node knows at its start whether it took
+//!   updates at its last one. A node that takes updates now and did not before, or the other
+//!   way round, counts that in its configuration version. One that takes none any more
+//!   removes the record and the default providers (`OTA_PROVIDERS_KEY`): they belong to
+//!   fabrics, and while the requestor is not at work nothing would take them away with
+//!   their fabric, so that a later fabric with the same index would find a provider it
+//!   never named. A node that is told to take updates again therefore knows no provider,
+//!   and emits no `VersionApplied` for what changed while it took none.
+//! - **One conversation at a time.** The calls of the product wait in the node and are
+//!   taken one after the other by the job of the handler, on the engine thread. A call
+//!   whose future the product dropped is abandoned, also in the middle of a download. A
+//!   question waits 90 seconds for its answer, the session it needs included, a download
+//!   five minutes for its next block.
+//! - **What an answer is.** An offer is one only when it has a version newer than the
+//!   node's, a token of 8 to 32 bytes and an image the node fetches over BDX from the
+//!   provider it asked; an image elsewhere (another node, HTTPS) is `Refused`, and so is a
+//!   provider that answers the question with an Interaction Model status, for instance
+//!   because the node has no access. A provider that is not reached, or goes silent, is
+//!   `Error::ProviderUnreachable`. A provider that takes the question about applying no
+//!   more has nothing to be applied: `Discard`. The notification that an image is applied
+//!   is sent once; when it does not arrive the product is told and nothing is repeated.
+//! - **The image.** It goes to the sink of the product block by block (1024 bytes), through
+//!   the facade's check of the header, the version, the size and the digest of the payload
+//!   (SHA-256 from rs-matter's crypto); nothing of it is kept. A provider that states a size beyond the limit of the
+//!   product is not asked for a single block.
+//! - **The state.** `UpdateState`, `UpdateStateProgress` and the events of the cluster are
+//!   what the product reports (`SelfUpdate::report_state`), through rs-matter's `OtaUpdate`;
+//!   the progress is counted by the engine while the product reports a download.
+//!   rs-matter's public interface has no way to give `TimeOut` as the reason of a return to
+//!   idle: it is reported as `Failure`.
+//! - **With the controller.** A node with both features lists the provider cluster while
+//!   its controller is started and the requestor cluster when it takes updates; they do
+//!   not know of each other.
+//!
+//! The in-process tests run the cases of the engine suite with the controller of this
+//! engine, on a node of its own, as the provider (`self_update_on_rsmatter`).
+//!
 //! # The node on Bluetooth
 //!
 //! A node of this engine is on the network before anybody commissions it, and a
@@ -1646,6 +1702,10 @@ mod reconnect_on_rsmatter;
 mod respond;
 #[cfg(all(test, feature = "controller"))]
 mod restart_on_rsmatter;
+#[cfg(feature = "self-update")]
+mod self_update;
+#[cfg(all(test, feature = "self-update", feature = "controller"))]
+mod self_update_on_rsmatter;
 mod sorted;
 #[cfg(all(test, feature = "controller"))]
 mod stop_on_rsmatter;

@@ -170,7 +170,7 @@ fn root_clusters_on_wifi(ethernet: &'static [Cluster<'static>]) -> &'static [Clu
 
 /// `base` with `extra` behind it, for a root endpoint that serves one cluster more than its
 /// kind of node has. Built once for each pair and kept, as the lists themselves are.
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "controller", feature = "self-update"))]
 fn root_clusters_with(
     base: &'static [Cluster<'static>],
     extra: &[Cluster<'static>],
@@ -455,10 +455,10 @@ pub(crate) struct Table {
     #[cfg(feature = "host-wifi")]
     root_on_ethernet: &'static [Cluster<'static>],
     /// The clusters of the root endpoint for its kind of node, without the further ones.
-    #[cfg(feature = "controller")]
+    #[cfg(any(feature = "controller", feature = "self-update"))]
     root_base: &'static [Cluster<'static>],
     /// The further clusters the root endpoint serves at the moment, by their ids.
-    #[cfg(feature = "controller")]
+    #[cfg(any(feature = "controller", feature = "self-update"))]
     root_extra: Vec<Cluster<'static>>,
 }
 
@@ -487,9 +487,9 @@ impl Table {
             shapes: ShapeCache::default(),
             #[cfg(feature = "host-wifi")]
             root_on_ethernet: ROOT.clusters,
-            #[cfg(feature = "controller")]
+            #[cfg(any(feature = "controller", feature = "self-update"))]
             root_base: ROOT.clusters,
-            #[cfg(feature = "controller")]
+            #[cfg(any(feature = "controller", feature = "self-update"))]
             root_extra: Vec::new(),
         }
     }
@@ -497,7 +497,7 @@ impl Table {
     /// Gives the root endpoint the clusters of its kind of node, `clusters`, and the
     /// further ones it serves. Returns whether that changed it.
     fn set_root_clusters(&mut self, clusters: &'static [Cluster<'static>]) -> bool {
-        #[cfg(feature = "controller")]
+        #[cfg(any(feature = "controller", feature = "self-update"))]
         let clusters = {
             self.root_base = clusters;
             root_clusters_with(clusters, &self.root_extra)
@@ -516,7 +516,7 @@ impl Table {
 
     /// Makes the root endpoint serve `cluster` beside the clusters of its kind of node, or
     /// no longer. Returns whether that changed it.
-    #[cfg(feature = "controller")]
+    #[cfg(any(feature = "controller", feature = "self-update"))]
     pub(crate) fn set_root_cluster(&mut self, cluster: &Cluster<'static>, served: bool) -> bool {
         let at = self
             .root_extra
@@ -533,6 +533,24 @@ impl Table {
             }
         }
         self.set_root_clusters(self.root_base)
+    }
+
+    /// Makes the root endpoint that of a node that takes updates of its own software, an
+    /// OTA Requestor beside the Root Node: the device type, and the cluster `requestor`.
+    #[cfg(feature = "self-update")]
+    pub(crate) fn set_ota_requestor(&mut self, requestor: &Cluster<'static>) {
+        const TYPES: &[DeviceType] = &[
+            rs_matter::dm::devices::DEV_TYPE_ROOT_NODE,
+            rs_matter::dm::devices::DEV_TYPE_OTA_REQUESTOR,
+        ];
+        self.set_root_cluster(requestor, true);
+        if let Some(root) = self
+            .endpoints
+            .iter_mut()
+            .find(|endpoint| endpoint.id == ROOT.id)
+        {
+            root.device_types = TYPES;
+        }
     }
 
     /// Makes the root endpoint that of a node on Wi-Fi, or of a node on Ethernet again.

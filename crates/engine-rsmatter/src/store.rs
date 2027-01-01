@@ -65,6 +65,29 @@ impl KeyIndex {
             .collect()
     }
 
+    /// Whether `key` is in the storage.
+    #[cfg(feature = "self-update")]
+    pub(crate) fn has(&self, key: u16) -> bool {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&key)
+    }
+
+    /// Removes `key` from the storage, when it is there.
+    ///
+    /// # Errors
+    ///
+    /// [`StorageError`] when the key could not be removed.
+    #[cfg(feature = "self-update")]
+    pub(crate) fn forget(&self, key: u16) -> Result<(), StorageError> {
+        if !self.has(key) {
+            return Ok(());
+        }
+        self.storage.remove(&key_name(key))?;
+        self.record_remove(key)
+    }
+
     fn save(&self, keys: &BTreeSet<u16>) -> Result<(), StorageError> {
         let bytes: Vec<u8> = keys.iter().flat_map(|key| key.to_le_bytes()).collect();
         self.storage.store(INDEX_KEY, &bytes)

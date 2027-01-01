@@ -197,6 +197,12 @@ pub(crate) struct NodeConfig {
     /// What says whether the host has a network, in place of its interfaces.
     #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
     pub(crate) host_network: Option<crate::hostnet::Judge>,
+    /// Whether the node takes updates of its own software.
+    #[cfg(feature = "self-update")]
+    pub(crate) takes_updates: bool,
+    /// How long the node waits for a provider of them.
+    #[cfg(feature = "self-update")]
+    pub(crate) update_patience: crate::self_update::Patience,
 }
 
 /// What the node knows about the network of its host, and what it does about the Wi-Fi of
@@ -240,6 +246,12 @@ impl HostSide {
         }
     }
 }
+
+/// The node as one that takes updates of its own software; nothing in a build without it.
+#[cfg(feature = "self-update")]
+type OwnUpdates = crate::self_update::State;
+#[cfg(not(feature = "self-update"))]
+type OwnUpdates = ();
 
 /// The advertising side of the node; nothing in a build without it.
 #[cfg(feature = "ble-advertise")]
@@ -377,6 +389,10 @@ fn run_node(
         host_wifi,
         #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
         host_network,
+        #[cfg(feature = "self-update")]
+        takes_updates,
+        #[cfg(feature = "self-update")]
+        update_patience,
     } = config;
     let NodeRole::Bridge { aggregator } = role else {
         return Err(Error::Unsupported {
@@ -559,17 +575,54 @@ fn run_node(
     #[cfg(all(test, feature = "controller"))]
     let requestor_state = crate::controller::update_device::State::new();
     #[cfg(all(test, feature = "controller"))]
-    let system = {
-        use crate::controller::update_device::{CLUSTER, Device, serves};
+    let scripted = {
+        use crate::controller::update_device::{CLUSTER, Device};
         if requestor.is_some() {
             table.borrow_mut().set_root_cluster(&CLUSTER, true);
         }
         let dataver = Dataver::new_rand(&mut crypto.rand().map_err(|e| facade_error(&e.into()))?);
+        Device::new(requestor, matter, &requestor_state, dataver)
+    };
+    #[cfg(all(test, feature = "controller", not(feature = "self-update")))]
+    let system = system.chain(
+        crate::controller::update_device::serves,
+        rs_matter::dm::Async(scripted),
+    );
+    // A node that takes updates of its own software is an OTA requestor: the cluster and
+    // the device type are on the root endpoint of such a node and of no other. The handler
+    // is in the chain of every node of a build that can, because the chain is a type; on
+    // a node that takes none the cluster is not listed, so no request reaches the handler,
+    // which would refuse it, and the handler does nothing.
+    #[cfg(feature = "self-update")]
+    let own_updates = crate::self_update::State::new(takes_updates, update_patience);
+    #[cfg(all(test, feature = "controller", feature = "self-update"))]
+    let test_requestor = scripted.is_scripted();
+    #[cfg(all(not(all(test, feature = "controller")), feature = "self-update"))]
+    let test_requestor = false;
+    #[cfg(feature = "self-update")]
+    let system = {
+        if takes_updates {
+            table
+                .borrow_mut()
+                .set_ota_requestor(&crate::self_update::CLUSTER);
+        }
+        let dataver = Dataver::new_rand(&mut crypto.rand().map_err(|e| facade_error(&e.into()))?);
+        let requestor = crate::self_update::Requestor::new(matter, &own_updates, shared, dataver);
+        #[cfg(all(test, feature = "controller"))]
+        let requestor = if test_requestor {
+            requestor.scripted(scripted)
+        } else {
+            requestor
+        };
         system.chain(
-            serves,
-            rs_matter::dm::Async(Device::new(requestor, matter, &requestor_state, dataver)),
+            |endpoint, cluster| {
+                endpoint == ROOT_ENDPOINT_ID && cluster == crate::self_update::CLUSTER.id
+            },
+            rs_matter::dm::Async(requestor),
         )
     };
+    #[cfg(not(feature = "self-update"))]
+    let own_updates = ();
     let data_model = (
         TableMetadata(Rc::clone(&table)),
         system
@@ -607,7 +660,26 @@ fn run_node(
     );
     #[cfg(not(feature = "controller"))]
     let im = InteractionModel::new(matter, &crypto, &buffers, data_model, &kv, &im_state);
+    // The requestor notes the version the node runs at every start, and only the requestor
+    // does: the record says that the node took updates when it started last.
+    #[cfg(feature = "self-update")]
+    let took_updates = index.has(rs_matter::persist::RUNNING_VERSION_KEY);
     block_on(im.startup()).map_err(|e| facade_error(&e))?;
+    // A node that takes updates now and did not before, or the other way round, has
+    // another root endpoint than the one its clients know. One that takes none any more
+    // forgets the default providers too: they belong to fabrics, and nothing would take
+    // them away with their fabric while the requestor is not at work.
+    #[cfg(feature = "self-update")]
+    if took_updates != takes_updates && !test_requestor {
+        if !takes_updates {
+            index
+                .forget(rs_matter::persist::OTA_PROVIDERS_KEY)
+                .and(index.forget(rs_matter::persist::RUNNING_VERSION_KEY))
+                .map_err(Error::Storage)?;
+        }
+        im.bump_configuration_version()
+            .map_err(|e| facade_error(&e))?;
+    }
     // What the node is to a commissioner, now that it knows what it holds.
     #[cfg(feature = "host-wifi")]
     {
@@ -848,8 +920,22 @@ fn run_node(
         snapshot
     });
     let mut service = pin!(service_loop(
-        shared, &im, matter, &crypto, &kv, &table, &index, &identity, &hold, &changes, &keep,
-        &side, &air, host, stop_reply
+        shared,
+        &im,
+        matter,
+        &crypto,
+        &kv,
+        &table,
+        &index,
+        &identity,
+        &hold,
+        &changes,
+        &keep,
+        &side,
+        &air,
+        host,
+        &own_updates,
+        stop_reply
     ));
     #[cfg(not(feature = "ble-advertise"))]
     let side_only = side.run(&kv);
@@ -1230,6 +1316,7 @@ async fn service_loop<C, G, B, T, K, R, O, S, const NS: usize, const NE: usize>(
     side: &S,
     air: &OnAir,
     host: &HostSide,
+    own_updates: &OwnUpdates,
     stop_reply: &mut Option<Reply<Result<(), Error>>>,
 ) -> Result<(), rs_matter::error::Error>
 where
@@ -1267,7 +1354,19 @@ where
             }
             other => {
                 handle_request(
-                    other, shared, im, matter, kv, table, index, identity, keep, side, air, host,
+                    other,
+                    shared,
+                    im,
+                    matter,
+                    kv,
+                    table,
+                    index,
+                    identity,
+                    keep,
+                    side,
+                    air,
+                    host,
+                    own_updates,
                 )
                 .await;
             }
@@ -1349,6 +1448,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
     side: &S,
     air: &OnAir,
     host: &HostSide,
+    own_updates: &OwnUpdates,
 ) where
     C: Crypto,
     B: ByteBuffers,
@@ -1501,6 +1601,8 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
         Request::Halt(reply) => reply.complete(Err(Error::NotRunning)),
         #[cfg(feature = "controller")]
         Request::Controller(command) => side.handle(command, kv).await,
+        #[cfg(feature = "self-update")]
+        Request::SelfUpdate(command) => own_updates.take(command),
         #[cfg(test)]
         Request::Read {
             endpoint,
@@ -1518,7 +1620,7 @@ async fn handle_request<C, B, T, K, R, S, const NS: usize, const NE: usize>(
             .dataver(endpoint.raw(), cluster.raw())
             .ok())),
     }
-    let _ = shared;
+    let _ = (shared, own_updates);
 }
 
 /// Tells the interaction model what an add or a removal changed, and bumps the node's

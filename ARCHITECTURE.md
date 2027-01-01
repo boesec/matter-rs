@@ -260,7 +260,11 @@ needs no feature for it, because an engine says in its capabilities whether it h
 the bridge asks for the cluster only then. The rs-matter engine has two more for Bluetooth, both off by default:
 `ble-transport`, the commissioning over Bluetooth and the radio seam, without a new
 dependency, and `ble`, the radio of this machine through BlueZ over D-Bus (Linux; elsewhere the
-feature adds nothing beyond `ble-transport`), which the binary's `ble` turns on. The binary builds with its defaults, with
+feature adds nothing beyond `ble-transport`), which the binary's `ble` turns on. The facade and
+the rs-matter engine have `self-update`, off by default: the contract of a node that takes updates
+of its own software over Matter (`SelfUpdate`) and the OTA requestor behind it. No feature of the
+binary turns it on yet, and a node of a build with it takes no updates unless the engine is told
+so. The binary builds with its defaults, with
 `--no-default-features --features role-bridge` and with
 `--no-default-features --features role-controller`; CI tests all three, so that a minimal build
 selects only its own features.

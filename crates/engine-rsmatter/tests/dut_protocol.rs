@@ -40,8 +40,16 @@ fn example_binary() -> PathBuf {
     if !cfg!(debug_assertions) {
         build.arg("--release");
     }
-    if cfg!(feature = "controller") {
-        build.args(["--features", "controller"]);
+    // The features these tests are about; the example is built with them when this test is.
+    let features: Vec<&str> = [
+        (cfg!(feature = "controller"), "controller"),
+        (cfg!(feature = "self-update"), "self-update"),
+    ]
+    .iter()
+    .filter_map(|(on, feature)| on.then_some(*feature))
+    .collect();
+    if !features.is_empty() {
+        build.args(["--features", &features.join(",")]);
     }
     let status = build.status().expect("cargo runs");
     assert!(status.success(), "the example builds");
@@ -361,6 +369,50 @@ fn dut_without_the_controller_refuses_the_option() {
         stderr
             .iter()
             .any(|line| line.contains("--controller needs a build with the feature")),
+        "{stderr:?}"
+    );
+}
+
+/// A node that is told to take updates starts, serves what it is told and stops as every
+/// other node; the option alone makes nothing else of it.
+#[cfg(feature = "self-update")]
+#[test]
+fn dut_that_takes_updates_stays_a_bridge() {
+    let state_dir = std::env::temp_dir().join(format!(
+        "matter-rs-dut-protocol-self-update-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    for start in ["first", "second"] {
+        let mut dut = Dut::start_with(&state_dir, &["--take-updates"]);
+        let ready = dut.expect("ready line", READY_TIMEOUT, |l| {
+            l.starts_with("onoff_node: ready")
+        });
+        assert!(ready.contains("commissioned=false"), "{start}: {ready}");
+        assert_eq!(dut.command("add 2 on-off-light"), "ok", "{start} start");
+        assert_eq!(dut.command("quit"), "ok", "{start} start");
+        let status = dut.child.wait().expect("the process ends");
+        assert!(status.success(), "{start} start: exit status {status}");
+    }
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+/// A build that cannot take updates refuses `--take-updates` instead of ignoring it.
+#[cfg(not(feature = "self-update"))]
+#[test]
+fn dut_that_cannot_take_updates_refuses_the_option() {
+    let state_dir = std::env::temp_dir().join(format!(
+        "matter-rs-dut-protocol-no-self-update-{}",
+        std::process::id()
+    ));
+    let mut dut = Dut::start_with(&state_dir, &["--take-updates"]);
+    let status = dut.child.wait().expect("the process ends");
+    assert_eq!(status.code(), Some(2), "exit status {status}");
+    let stderr = dut.stderr.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        stderr
+            .iter()
+            .any(|line| line.contains("--take-updates needs a build with the feature")),
         "{stderr:?}"
     );
 }

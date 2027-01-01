@@ -11,7 +11,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-matter-rs-engine = { path = "../../engine", features = ["controller"] }
+matter-rs-engine = { path = "../../engine", features = ["controller", "self-update"] }
 matter-rs-engine-rsmatter = { path = "..", features = ["controller"] }
 
 # A workspace of its own: the fuzz crate needs a nightly toolchain and libFuzzer, so it stays
@@ -30,6 +30,13 @@ bench = false
 [[bin]]
 name = "fabrics_list"
 path = "fuzz_targets/fabrics_list.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "image_check"
+path = "fuzz_targets/image_check.rs"
 test = false
 doc = false
 bench = false

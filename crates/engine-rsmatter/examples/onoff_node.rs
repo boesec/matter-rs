@@ -14,7 +14,7 @@
 //!            [--passcode N] [--ipv4-only] [--print-pairing] [--no-initial-device]
 //!            [--endpoint-capacity N] [--heap-stats] [--controller]
 //!            [--bluetooth-advertise BUS] [--bluetooth-adapter NAME]
-//!            [--host-wifi BUS]
+//!            [--host-wifi BUS] [--take-updates]
 //! ```
 //!
 //! Unless `--no-initial-device` is given, the node starts with one on/off light at endpoint 2,
@@ -50,6 +50,11 @@
 //! bus for the word `system`. It changes the network of the machine it runs on: the node
 //! then starts without a network, and joins the Wi-Fi it is given. It needs a build for
 //! Linux with the feature `host-wifi-nm` and is refused otherwise.
+//!
+//! `--take-updates` makes the node an OTA requestor: its root endpoint lists the OTA Software
+//! Update Requestor cluster and the device type of a requestor, and it keeps the default
+//! providers its administrators write. The example asks no provider and fetches nothing. It
+//! needs a build with the feature `self-update` and is refused otherwise.
 //!
 //! # Line protocol on standard input
 //!
@@ -194,6 +199,7 @@ struct Options {
     bluetooth_bus: Option<String>,
     bluetooth_adapter: Option<String>,
     host_wifi_bus: Option<String>,
+    take_updates: bool,
 }
 
 /// Whether this build can advertise the node over Bluetooth.
@@ -243,6 +249,21 @@ fn with_wifi_setup(engine: RsMatterEngine, _options: &Options) -> RsMatterEngine
     engine
 }
 
+/// The engine whose node takes updates of its own software, when the options ask for it.
+#[cfg(feature = "self-update")]
+fn taking_updates(engine: RsMatterEngine, options: &Options) -> RsMatterEngine {
+    if options.take_updates {
+        engine.taking_updates()
+    } else {
+        engine
+    }
+}
+
+#[cfg(not(feature = "self-update"))]
+fn taking_updates(engine: RsMatterEngine, _options: &Options) -> RsMatterEngine {
+    engine
+}
+
 /// The pairing information of `identity` as the node of these options shows it.
 fn pairing_info(
     identity: &NodeIdentity,
@@ -273,6 +294,7 @@ fn parse_options() -> Result<Options, String> {
         bluetooth_bus: None,
         bluetooth_adapter: None,
         host_wifi_bus: None,
+        take_updates: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -313,6 +335,14 @@ fn parse_options() -> Result<Options, String> {
                     ));
                 }
                 options.controller = true;
+            }
+            "--take-updates" => {
+                if !cfg!(feature = "self-update") {
+                    return Err(String::from(
+                        "--take-updates needs a build with the feature `self-update`",
+                    ));
+                }
+                options.take_updates = true;
             }
             "--bluetooth-advertise" | "--bluetooth-adapter" if !CAN_ADVERTISE => {
                 return Err(format!(
@@ -1237,6 +1267,7 @@ fn run(options: Options) -> Result<(), String> {
     };
     let engine = on_air(engine, &options);
     let engine = with_wifi_setup(engine, &options);
+    let engine = taking_updates(engine, &options);
     let node = block_on(engine.start(
         identity.clone(),
         network,

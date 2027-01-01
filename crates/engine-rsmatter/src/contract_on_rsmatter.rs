@@ -166,6 +166,13 @@ impl EngineUnderTest for RsMatterUnderTest {
         }))
     }
 
+    #[cfg(all(feature = "self-update", feature = "controller"))]
+    fn self_update(&self) -> Option<matter_rs_engine::contract::SelfUpdateFixture> {
+        Some(crate::self_update_on_rsmatter::fixture(|engine| {
+            *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(engine));
+        }))
+    }
+
     #[cfg(feature = "ble-advertise")]
     fn advertising(&self) -> Option<matter_rs_engine::contract::AdvertisingFixture> {
         let beacon = crate::beacon_fake::FakeBeacon::new();
@@ -314,6 +321,18 @@ mod with_controller {
 
         fn data_version(&self, endpoint: EndpointId, cluster: ClusterId) -> Option<u32> {
             self.0.data_version(endpoint, cluster)
+        }
+
+        /// The node that takes updates is a provider of them too, to the devices of its
+        /// controller: the two clusters are on one root endpoint.
+        #[cfg(feature = "self-update")]
+        fn self_update(&self) -> Option<matter_rs_engine::contract::SelfUpdateFixture> {
+            self.0
+                .self_update()
+                .map(|fixture| matter_rs_engine::contract::SelfUpdateFixture {
+                    engine: Box::new(WithController(fixture.engine)),
+                    ..fixture
+                })
         }
 
         #[cfg(feature = "ble-advertise")]

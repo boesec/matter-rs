@@ -46,6 +46,7 @@ pub(crate) const CLUSTER: Cluster<'static> = OtaRequestorHandler::CLUSTER;
 const TICK: embassy_time::Duration = embassy_time::Duration::from_millis(20);
 
 /// Whether the requestor cluster is asked: the root endpoint, that cluster.
+#[cfg(not(feature = "self-update"))]
 pub(crate) fn serves(endpoint: u16, cluster: u32) -> bool {
     endpoint == ROOT_ENDPOINT_ID && cluster == CLUSTER.id
 }
@@ -224,6 +225,12 @@ pub(crate) struct Device<'a> {
 }
 
 impl<'a> Device<'a> {
+    /// Whether the node is such a device.
+    #[cfg(feature = "self-update")]
+    pub(crate) fn is_scripted(&self) -> bool {
+        self.script.is_some()
+    }
+
     pub(crate) fn new(
         script: Option<Arc<Script>>,
         matter: &'a Matter<'a>,
@@ -534,7 +541,12 @@ impl Handler for Device<'_> {
     }
 
     fn lifecycle(&self, ctx: impl HandlerContext, op: LifecycleOp) -> Result<(), Error> {
-        self.cluster.lifecycle(ctx, op)
+        // Only a node that is such a device: every other one keeps its storage as it is.
+        if self.script.is_some() {
+            self.cluster.lifecycle(ctx, op)
+        } else {
+            Ok(())
+        }
     }
 
     fn run(&self, ctx: impl HandlerContext) -> impl Future<Output = Result<(), Error>> {

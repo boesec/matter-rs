@@ -89,6 +89,10 @@ pub struct RsMatterEngine {
     host_wifi: Option<Arc<dyn matter_rs_engine::HostWifi>>,
     #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
     host_network: Option<crate::hostnet::Judge>,
+    #[cfg(feature = "self-update")]
+    takes_updates: bool,
+    #[cfg(feature = "self-update")]
+    update_patience: crate::self_update::Patience,
     inner: Mutex<Inner>,
 }
 
@@ -136,6 +140,10 @@ impl RsMatterEngine {
             host_wifi: None,
             #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
             host_network: None,
+            #[cfg(feature = "self-update")]
+            takes_updates: false,
+            #[cfg(feature = "self-update")]
+            update_patience: crate::self_update::Patience::default(),
             inner: Mutex::new(Inner {
                 shared: None,
                 thread: None,
@@ -218,6 +226,29 @@ impl RsMatterEngine {
     #[must_use]
     pub fn with_host_wifi(mut self, backend: Arc<dyn matter_rs_engine::HostWifi>) -> Self {
         self.host_wifi = Some(backend);
+        self
+    }
+
+    /// Makes the node one that takes updates of its own software: its root endpoint gets
+    /// the OTA Software Update Requestor cluster and the device type of a requestor, and
+    /// [`Running::self_update`] is what the product asks providers, fetches images and
+    /// reports its state through. The engine installs nothing and asks nobody by itself.
+    ///
+    /// A node that is not told so is what it always was: it lists neither, stores nothing
+    /// of it and runs none of it. One that was told so at its last start and is not at this
+    /// one forgets the default providers its fabrics gave it.
+    #[cfg(feature = "self-update")]
+    #[must_use]
+    pub fn taking_updates(mut self) -> Self {
+        self.takes_updates = true;
+        self
+    }
+
+    /// Sets how long the node waits for a provider. For in-process tests.
+    #[cfg(all(test, feature = "self-update", feature = "controller"))]
+    #[must_use]
+    pub(crate) fn with_update_patience(mut self, patience: crate::self_update::Patience) -> Self {
+        self.update_patience = patience;
         self
     }
 
@@ -460,6 +491,10 @@ impl Engine for RsMatterEngine {
                     host_wifi: self.host_wifi.clone(),
                     #[cfg(all(test, any(feature = "ble-advertise", feature = "host-wifi")))]
                     host_network: self.host_network.clone(),
+                    #[cfg(feature = "self-update")]
+                    takes_updates: self.takes_updates,
+                    #[cfg(feature = "self-update")]
+                    update_patience: self.update_patience,
                 };
                 let thread_shared = Arc::clone(&shared);
                 let thread = thread::Builder::new()
@@ -478,6 +513,10 @@ impl Engine for RsMatterEngine {
                 Some(Ok(port)) => {
                     self.lock().port = Some(port);
                     let running: Box<dyn Running> = Box::new(RunningNode {
+                        #[cfg(feature = "self-update")]
+                        self_update: self.takes_updates.then(|| crate::self_update::Handle {
+                            shared: Arc::clone(&shared),
+                        }),
                         shared,
                         capabilities: self.capabilities(),
                     });
@@ -582,6 +621,9 @@ impl ControllerEngine for RsMatterEngine {
 struct RunningNode {
     shared: Arc<Shared>,
     capabilities: Capabilities,
+    /// The node as one that takes updates, when it was started as one.
+    #[cfg(feature = "self-update")]
+    self_update: Option<crate::self_update::Handle>,
 }
 
 impl RunningNode {
@@ -703,6 +745,13 @@ impl Running for RunningNode {
 
     fn factory_reset(&self) -> BoxFuture<'_, Result<(), Error>> {
         self.request(Request::FactoryReset)
+    }
+
+    #[cfg(feature = "self-update")]
+    fn self_update(&self) -> Option<&dyn matter_rs_engine::SelfUpdate> {
+        self.self_update
+            .as_ref()
+            .map(|handle| handle as &dyn matter_rs_engine::SelfUpdate)
     }
 
     fn capabilities(&self) -> Capabilities {

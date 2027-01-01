@@ -69,6 +69,14 @@ ble-advertise = ["rs-matter/zbus", "dep:futures-lite", "dep:zruntime"]
 # Ethernet handlers on its root endpoint, as ever, and a node that is given no backend is a
 # node on Ethernet in a build with it.
 host-wifi = []
+# The node takes updates of its own software: the OTA Software Update Requestor cluster and
+# the device type of one on the root endpoint, and what asks a provider, fetches an image
+# over BDX and tells the provider what became of it, behind `matter_rs_engine::SelfUpdate`.
+# It brings no new dependency and decides nothing: when to ask, what to install and how are
+# the product's. Off by default: a build without it contains nothing of it, and a node of a
+# build with it that was not told to take updates (`RsMatterEngine::taking_updates`) lists
+# and stores what it always did.
+self-update = ["matter-rs-engine/self-update"]
 # The backend for hosts whose network is run by NetworkManager, over D-Bus with `zbus`, the
 # same connection code the Bluetooth features use. Linux only: elsewhere it adds no backend.
 # Off by default, so that a build without it links no D-Bus code.
