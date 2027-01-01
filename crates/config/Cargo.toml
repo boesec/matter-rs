@@ -62,6 +62,9 @@ log-json = []
 # The binary serves the management API. Without it, a `[management]` section is refused by the
 # validation. Selected by the binary's `mgmt-api` feature and by the management API crate.
 mgmt-api = []
+# The binary takes updates of itself over Matter. Without it, `[self_update] enabled = true` is
+# refused by the validation. Selected by the binary's `self-update` feature.
+self-update = []
 
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }

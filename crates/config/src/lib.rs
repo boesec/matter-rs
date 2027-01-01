@@ -76,7 +76,8 @@ pub use load::{
     BluetoothConfig, BluetoothProxyConfig, MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig,
 };
 pub use load::{
-    Config, ConfigSource, Loaded, ManagementConfig, NodeConfig, StateConfig, load_source,
+    Config, ConfigSource, Loaded, ManagementConfig, NodeConfig, SelfUpdateConfig, StateConfig,
+    load_source,
 };
 #[cfg(feature = "role-bridge")]
 pub use load::{DeviceConfig, DeviceMapping, PartConfig};
@@ -94,9 +95,9 @@ pub use model::{
 pub use model::{BluetoothProxySection, BluetoothSection, HostWifiBackend, WifiSection};
 pub use model::{
     BridgeSection, ConfigFile, DEFAULT_MANAGEMENT_LISTEN, DEFAULT_PORT, DEFAULT_PRODUCT_ID,
-    DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,
+    DEFAULT_SELF_UPDATE_IMAGE_SIZE, DEFAULT_VENDOR_ID, DeviceLayout, DeviceSection, LogFormat, LogLevel, LogSection,
     ManagementSection, Mode, NetworkSection, NodeAttestationSection, NodeSection, PartSection,
-    PasscodeVerifierSection, StateSection,
+    PasscodeVerifierSection, SelfUpdateSection, StateSection, UpdateConfirmation,
 };
 #[cfg(feature = "thread")]
 pub use model::{

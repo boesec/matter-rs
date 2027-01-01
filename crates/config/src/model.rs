@@ -118,6 +118,80 @@ pub struct ConfigFile {
     #[cfg(feature = "thread")]
     #[serde(default)]
     pub thread: Option<ThreadSection>,
+    /// Updates of matter-rs itself over Matter: with `enabled = true` the node is an OTA
+    /// requestor, so that an ecosystem or another controller it is paired with can offer it
+    /// a newer release, and the service downloads an offered image and hands it to the update
+    /// helper of the package (`matter-rs-update`), which checks its signature and installs it.
+    /// The service itself never changes its program. Two switches are needed: this section
+    /// and the helper, which root switches on with `matter-rs-update enable`. With only this
+    /// one the service starts as always, says so in its log, and the node is no requestor.
+    /// Only releases signed with the keys the helper was built with are installed, and only
+    /// newer ones. `enabled = true` needs a build with the Cargo feature `self-update`.
+    /// Changing the section takes a restart.
+    #[serde(default)]
+    pub self_update: Option<SelfUpdateSection>,
+}
+
+/// Updates of matter-rs itself.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelfUpdateSection {
+    /// Take updates of matter-rs over Matter. `false`, the default, keeps the section and
+    /// changes nothing on the node.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Whose confirmation an installation needs. `"administrator"`: the node tells the
+    /// provider that it cannot ask anybody, so the provider offers only what its own user
+    /// agreed to, and an offer counts as the confirmation: the install button of an ecosystem
+    /// is enough. `"local"`: nothing is installed unless it was allowed here, with
+    /// `matter-rs self-update allow` (a window of some minutes) or `matter-rs self-update
+    /// install <version>` for an offer that was seen, or with the management API.
+    #[serde(default)]
+    pub confirm: UpdateConfirmation,
+    /// Allow an installation to be started over MQTT. Off by default. It has no effect yet:
+    /// this version of matter-rs does not start updates of itself over MQTT, and the
+    /// validation says so.
+    #[serde(default)]
+    pub mqtt_start: bool,
+    /// Ask the default providers the ecosystems set once a day whether there is a newer
+    /// release. With `false` a provider is asked only when it announces itself or when
+    /// `matter-rs self-update check` asks.
+    #[serde(default = "default_true")]
+    pub check: bool,
+    /// The largest update image that is downloaded, in megabytes (1,000,000 bytes). A larger
+    /// one is refused before it is fetched.
+    #[serde(default = "default_self_update_image_size")]
+    #[schemars(range(min = 1, max = 1024))]
+    pub max_image_size: u16,
+}
+
+/// Whose confirmation an update of matter-rs itself needs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateConfirmation {
+    /// The administrator that offers the update has confirmed it.
+    #[default]
+    Administrator,
+    /// The installation is confirmed at this service.
+    Local,
+}
+
+impl UpdateConfirmation {
+    /// The value as the configuration file writes it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Administrator => "administrator",
+            Self::Local => "local",
+        }
+    }
+}
+
+/// The default of `self_update.max_image_size`, in megabytes.
+pub const DEFAULT_SELF_UPDATE_IMAGE_SIZE: u16 = 64;
+
+const fn default_self_update_image_size() -> u16 {
+    DEFAULT_SELF_UPDATE_IMAGE_SIZE
 }
 
 /// Thread networks.

@@ -47,7 +47,8 @@ them changed says that a restart is required and names it:
 `management.enabled`, `management.listen`, `management.token`, `controller.max_nodes`,
 `controller.report_interval`, `controller.fabric_label`, `controller.attestation`,
 `controller.wifi`, `controller.updates`, `bluetooth.enabled`, `bluetooth.adapter`,
-`bluetooth.advertise`, `bluetooth.host_wifi`, `bluetooth.proxy`, `thread.enabled`, `thread.radio`.
+`bluetooth.advertise`, `bluetooth.host_wifi`, `bluetooth.proxy`, `thread.enabled`, `thread.radio`,
+`self_update`.
 
 ## Top-level keys
 
@@ -479,3 +480,17 @@ This section is optional.
 |---|---|---|---|
 | `enabled` | boolean | `true` | Whether Thread networks are used. `false` keeps the section and the stored networks and switches them off. |
 | `radio` | a table with `device` | – | A Thread radio of this machine: a radio stick with a radio co-processor (RCP) firmware, driven by the border router agent `otbr-agent`, which runs beside the service as a service of its own (package `matter-rs-otbr`). The unit of the agent reads this table and starts the agent with it; the service asks the agent for its state and tells it to form, join or leave a network (`matter-rs thread radio`). Nothing is formed or joined by itself. Needs a build with the Cargo feature `thread-radio`. |
+
+## `[self_update]`
+
+Updates of matter-rs itself over Matter: with `enabled = true` the node is an OTA requestor, so that an ecosystem or another controller it is paired with can offer it a newer release, and the service downloads an offered image and hands it to the update helper of the package (`matter-rs-update`), which checks its signature and installs it. The service itself never changes its program. Two switches are needed: this section and the helper, which root switches on with `matter-rs-update enable`. With only this one the service starts as always, says so in its log, and the node is no requestor. Only releases signed with the keys the helper was built with are installed, and only newer ones. `enabled = true` needs a build with the Cargo feature `self-update`. Changing the section takes a restart.
+
+This section is optional.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | boolean | `false` | Take updates of matter-rs over Matter. `false`, the default, keeps the section and changes nothing on the node. |
+| `confirm` | one of `"administrator"`, `"local"` | `"administrator"` | Whose confirmation an installation needs. `"administrator"`: the node tells the provider that it cannot ask anybody, so the provider offers only what its own user agreed to, and an offer counts as the confirmation: the install button of an ecosystem is enough. `"local"`: nothing is installed unless it was allowed here, with `matter-rs self-update allow` (a window of some minutes) or `matter-rs self-update install <version>` for an offer that was seen, or with the management API. |
+| `mqtt_start` | boolean | `false` | Allow an installation to be started over MQTT. Off by default. It has no effect yet: this version of matter-rs does not start updates of itself over MQTT, and the validation says so. |
+| `check` | boolean | `true` | Ask the default providers the ecosystems set once a day whether there is a newer release. With `false` a provider is asked only when it announces itself or when `matter-rs self-update check` asks. |
+| `max_image_size` | integer, 1 to 1024 | `64` | The largest update image that is downloaded, in megabytes (1,000,000 bytes). A larger one is refused before it is fetched. |

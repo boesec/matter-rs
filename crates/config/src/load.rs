@@ -31,6 +31,7 @@ mod devices;
 mod include;
 mod management;
 mod node;
+mod self_update;
 #[cfg(feature = "thread-radio")]
 mod thread;
 
@@ -43,6 +44,7 @@ pub use controller::{
 #[cfg(feature = "bluetooth")]
 pub use controller::{MAX_WIFI_PASSWORD_LEN, MAX_WIFI_SSID_LEN, WifiConfig};
 pub use management::ManagementConfig;
+pub use self_update::SelfUpdateConfig;
 use node::ResolvedNode;
 #[cfg(feature = "thread-radio")]
 pub use thread::thread_radio_from_text;
@@ -103,6 +105,9 @@ pub struct Config {
     /// `thread-radio` refuses the table and has no such field.
     #[cfg(feature = "thread-radio")]
     pub thread_radio: Option<matter_rs_thread_radio::RadioSettings>,
+    /// Updates of matter-rs itself; everything off without the `[self_update]` section. A
+    /// build without the Cargo feature `self-update` refuses `enabled = true`.
+    pub self_update: SelfUpdateConfig,
     /// Bridged devices by id, each with the mapping of its adapter's kind: those of the file
     /// and those of its devices file.
     #[cfg(feature = "role-bridge")]
@@ -258,6 +263,8 @@ pub(crate) struct Build {
     pub(crate) thread: bool,
     /// Whether the binary drives a Thread radio of its machine (feature `thread-radio`).
     pub(crate) thread_radio: bool,
+    /// Whether the binary takes updates of itself (feature `self-update`).
+    pub(crate) self_update: bool,
 }
 
 impl Build {
@@ -274,6 +281,7 @@ impl Build {
             host_wifi: cfg!(feature = "host-wifi"),
             thread: cfg!(feature = "thread"),
             thread_radio: cfg!(feature = "thread-radio"),
+            self_update: cfg!(feature = "self-update"),
         }
     }
 
@@ -405,6 +413,8 @@ pub(crate) fn load_with_build(
              the controller (`mode = \"controller\"`)",
         );
     }
+    let self_update =
+        self_update::resolve_self_update(file.as_ref(), &document, build, &mut out);
     #[allow(unused_mut)]
     let mut report = out.into_report();
     #[cfg(feature = "role-bridge")]
@@ -464,6 +474,7 @@ pub(crate) fn load_with_build(
                     config.thread_radio = thread_radio;
                 }
             }
+            config.self_update = self_update;
             config.devices_file = devices_file;
             Ok(Loaded {
                 config,
@@ -1013,6 +1024,7 @@ fn build_config(
         thread: false,
         #[cfg(feature = "thread-radio")]
         thread_radio: None,
+        self_update: SelfUpdateConfig::default(),
         #[cfg(feature = "role-bridge")]
         devices,
         // Set by the caller, which read the file.

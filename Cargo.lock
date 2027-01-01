@@ -2384,6 +2384,7 @@ dependencies = [
  "matter-rs-thread-radio",
  "matter-rs-ui",
  "matter-rs-ui-core",
+ "matter-rs-update-image",
  "qrcodegen",
  "rumqttc",
  "rumqttd",

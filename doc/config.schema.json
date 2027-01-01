@@ -71,6 +71,10 @@
     "thread": {
       "description": "Thread networks: the controller keeps the datasets of the Thread networks its operator\nimports (`matter-rs thread import`) and hands the right one to a Thread device while\nit commissions it over Bluetooth. The section's presence switches that on. The\ndatasets are not part of this file: they hold the network keys and are kept in the\nstate directory. Without a `[thread.radio]` table the service has no Thread radio and\nforms no network; the devices are reached through a border router of the network. It\nneeds a build with the Cargo feature `thread`. In bridge mode the section has no\neffect and the validation says so. Changing it takes a restart.",
       "$ref": "#/$defs/ThreadSection"
+    },
+    "self_update": {
+      "description": "Updates of matter-rs itself over Matter: with `enabled = true` the node is an OTA\nrequestor, so that an ecosystem or another controller it is paired with can offer it\na newer release, and the service downloads an offered image and hands it to the update\nhelper of the package (`matter-rs-update`), which checks its signature and installs it.\nThe service itself never changes its program. Two switches are needed: this section\nand the helper, which root switches on with `matter-rs-update enable`. With only this\none the service starts as always, says so in its log, and the node is no requestor.\nOnly releases signed with the keys the helper was built with are installed, and only\nnewer ones. `enabled = true` needs a build with the Cargo feature `self-update`.\nChanging the section takes a restart.",
+      "$ref": "#/$defs/SelfUpdateSection"
     }
   },
   "required": [
@@ -1093,6 +1097,56 @@
         "device"
       ],
       "description": "The Thread radio of this machine."
+    },
+    "SelfUpdateSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Take updates of matter-rs over Matter. `false`, the default, keeps the section and\nchanges nothing on the node.",
+          "default": false
+        },
+        "confirm": {
+          "$ref": "#/$defs/UpdateConfirmation",
+          "description": "Whose confirmation an installation needs. `\"administrator\"`: the node tells the\nprovider that it cannot ask anybody, so the provider offers only what its own user\nagreed to, and an offer counts as the confirmation: the install button of an ecosystem\nis enough. `\"local\"`: nothing is installed unless it was allowed here, with\n`matter-rs self-update allow` (a window of some minutes) or `matter-rs self-update\ninstall <version>` for an offer that was seen, or with the management API.",
+          "default": "administrator"
+        },
+        "mqtt_start": {
+          "type": "boolean",
+          "description": "Allow an installation to be started over MQTT. Off by default. It has no effect yet:\nthis version of matter-rs does not start updates of itself over MQTT, and the\nvalidation says so.",
+          "default": false
+        },
+        "check": {
+          "type": "boolean",
+          "description": "Ask the default providers the ecosystems set once a day whether there is a newer\nrelease. With `false` a provider is asked only when it announces itself or when\n`matter-rs self-update check` asks.",
+          "default": true
+        },
+        "max_image_size": {
+          "type": "integer",
+          "format": "uint16",
+          "minimum": 1,
+          "maximum": 1024,
+          "description": "The largest update image that is downloaded, in megabytes (1,000,000 bytes). A larger\none is refused before it is fetched.",
+          "default": 64
+        }
+      },
+      "description": "Updates of matter-rs itself."
+    },
+    "UpdateConfirmation": {
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "administrator",
+          "description": "The administrator that offers the update has confirmed it."
+        },
+        {
+          "type": "string",
+          "const": "local",
+          "description": "The installation is confirmed at this service."
+        }
+      ],
+      "description": "Whose confirmation an update of matter-rs itself needs."
     }
   }
 }

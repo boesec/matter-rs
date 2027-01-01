@@ -24,7 +24,8 @@ use crate::load::Config;
 /// that table and its `dcl` table, `controller.wifi` for both keys of that table,
 /// `controller.updates` for every key of that table, and
 /// `bluetooth.enabled` for the presence of the section, `thread.enabled` for the presence
-/// of that one, and `thread.radio` for every key of that table.
+/// of that one, `thread.radio` for every key of that table, and `self_update` for every key
+/// of that section.
 pub const RESTART_ONLY_KEYS: &[&str] = &[
     "mode",
     "node.vendor_id",
@@ -69,6 +70,7 @@ pub const RESTART_ONLY_KEYS: &[&str] = &[
     "bluetooth.proxy",
     "thread.enabled",
     "thread.radio",
+    "self_update",
 ];
 
 /// The ids of one kind of table (`[adapters.<id>]` or `[devices.<id>]`), sorted by what a
@@ -228,7 +230,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
     // Without the feature the table is refused, so there is nothing to compare.
     #[cfg(not(feature = "thread-radio"))]
     let thread_radio = false;
-    let differs: [(&'static str, bool); 43] = [
+    let differs: [(&'static str, bool); 44] = [
         ("mode", running.mode != new.mode),
         ("node.vendor_id", a.vendor_id != b.vendor_id),
         ("node.product_id", a.product_id != b.product_id),
@@ -309,6 +311,7 @@ fn restart_required(running: &Config, new: &Config) -> Vec<&'static str> {
         ("bluetooth.proxy", bluetooth_proxy),
         ("thread.enabled", thread_enabled),
         ("thread.radio", thread_radio),
+        ("self_update", running.self_update != new.self_update),
     ];
     debug_assert!(
         differs
@@ -407,6 +410,7 @@ mod tests {
             host_wifi: cfg!(feature = "bluetooth"),
             thread: cfg!(feature = "thread"),
             thread_radio: cfg!(feature = "thread-radio"),
+            self_update: true,
         };
         let environment = FakeEnvironment::default()
             .with_var("HOME", "/home/someone")
@@ -698,6 +702,7 @@ mod tests {
         } else {
             new
         };
+        let new = format!("{new}[self_update]\nconfirm = \"local\"\n");
         let diff = diff(&running, &new);
         let expected: Vec<&str> = RESTART_ONLY_KEYS
             .iter()

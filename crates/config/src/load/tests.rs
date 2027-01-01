@@ -37,6 +37,7 @@ fn build() -> Build {
         host_wifi: cfg!(feature = "bluetooth"),
         thread: cfg!(feature = "thread"),
         thread_radio: cfg!(feature = "thread-radio"),
+        self_update: true,
     }
 }
 
@@ -4198,5 +4199,118 @@ mod bluetooth {
             assert!(!output.contains("the-name-of-home"), "{output}");
             assert!(!output.contains("the-password-of-home"), "{output}");
         }
+    }
+}
+
+mod self_update {
+    use super::*;
+    use crate::load::SelfUpdateConfig;
+    use crate::model::UpdateConfirmation;
+
+    /// A build that cannot take updates of itself, whatever the features of this test build.
+    fn without() -> Build {
+        Build {
+            self_update: false,
+            ..build()
+        }
+    }
+
+    #[test]
+    fn without_the_section_everything_is_off() {
+        let config = loaded(MINIMAL).config;
+        assert_eq!(config.self_update, SelfUpdateConfig::default());
+        assert!(!config.self_update.enabled);
+        assert_eq!(config.self_update.confirm, UpdateConfirmation::Administrator);
+        assert!(!config.self_update.mqtt_start);
+        assert!(config.self_update.check);
+        assert_eq!(config.self_update.max_image_size, 64_000_000);
+    }
+
+    #[test]
+    fn the_section_alone_switches_nothing_on() {
+        let loaded = loaded(&format!("{MINIMAL}[self_update]\n"));
+        assert!(warnings(&loaded).is_empty());
+        assert_eq!(loaded.config.self_update, SelfUpdateConfig::default());
+    }
+
+    #[test]
+    fn every_key_is_read() {
+        let loaded = loaded(&format!(
+            "{MINIMAL}[self_update]\nenabled = true\nconfirm = \"local\"\ncheck = false\n\
+             max_image_size = 10\n"
+        ));
+        assert!(warnings(&loaded).is_empty());
+        assert_eq!(
+            loaded.config.self_update,
+            SelfUpdateConfig {
+                enabled: true,
+                confirm: UpdateConfirmation::Local,
+                mqtt_start: false,
+                check: false,
+                max_image_size: 10_000_000,
+            }
+        );
+    }
+
+    #[test]
+    fn what_the_schema_refuses() {
+        for (text, names) in [
+            ("confirm = \"nobody\"\n", "confirm"),
+            ("confirm = true\n", "confirm"),
+            ("enabled = \"yes\"\n", "enabled"),
+            ("max_image_size = 0\n", "max_image_size"),
+            ("max_image_size = 1025\n", "max_image_size"),
+            ("helper = \"/tmp/status.json\"\n", "helper"),
+        ] {
+            let errors = errors(&format!("{MINIMAL}[self_update]\n{text}"));
+            assert!(
+                errors.iter().any(|error| error.to_string().contains(names)),
+                "{text}: {errors:?}"
+            );
+        }
+    }
+
+    /// The key is known, so that a file written for a later version loads; it says that it
+    /// does nothing.
+    #[test]
+    fn starting_over_mqtt_is_accepted_and_said_to_have_no_effect() {
+        let loaded = loaded(&format!("{MINIMAL}[self_update]\nmqtt_start = true\n"));
+        assert!(loaded.config.self_update.mqtt_start);
+        let warnings = warnings(&loaded);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("has no effect yet"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_build_without_the_feature_refuses_to_switch_it_on_by_its_name() {
+        let errors = errors_with(
+            &format!("{MINIMAL}[self_update]\nenabled = true\n"),
+            &environment(),
+            &without(),
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let message = errors[0].to_string();
+        assert!(message.contains("Cargo feature `self-update`"), "{message}");
+        assert!(message.contains("self_update.enabled"), "{message}");
+    }
+
+    /// A file that keeps the section switched off is the same file for every build.
+    #[test]
+    fn a_build_without_the_feature_accepts_the_section_switched_off() {
+        for text in ["[self_update]\n", "[self_update]\nenabled = false\nconfirm = \"local\"\n"] {
+            let loaded = load_with_build(
+                &source(&format!("{MINIMAL}{text}")),
+                &environment(),
+                &without(),
+            )
+            .expect("the file loads");
+            assert!(!loaded.config.self_update.enabled);
+        }
+    }
+
+    #[test]
+    fn this_build_says_what_it_can() {
+        let result = load_text(&format!("{MINIMAL}[self_update]\nenabled = true\n"));
+        assert_eq!(result.is_ok(), cfg!(feature = "self-update"));
     }
 }
