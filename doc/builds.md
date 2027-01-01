@@ -17,7 +17,8 @@ themselves are described in [ARCHITECTURE.md](../ARCHITECTURE.md#9-cargo-feature
 
 The management API (`mgmt-api`), the web UI (`ui`), Bluetooth (`ble`), the Wi-Fi of the
 machine (`host-wifi`), a lent Bluetooth radio (`ble-proxy`), Thread networks (`thread`), a Thread radio of the machine (`thread-radio`) and
-the process adapter (`adapter-process`)
+the process adapter (`adapter-process`) and updates of the service itself over Matter
+(`self-update`, see [self-update.md](self-update.md))
 are part of no other build; add them to the feature list of any build that needs them.
 Bluetooth goes with either controller build (`--features role-controller,ble`): the controller
 then also finds new Wi-Fi devices over the Bluetooth service of Linux and gives them their
