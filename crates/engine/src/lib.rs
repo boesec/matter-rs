@@ -200,7 +200,9 @@ mod status;
 mod storage;
 #[cfg(feature = "testing")]
 pub mod testing;
-#[cfg(feature = "controller")]
+#[cfg(feature = "self-update")]
+pub mod self_update;
+#[cfg(any(feature = "controller", feature = "self-update"))]
 pub mod update;
 mod value;
 
@@ -233,8 +235,10 @@ pub use id::{
     AttributeId, ClusterId, CommandId, DeviceTypeId, EndpointId, EventId, FabricIndex, ProductId,
     ROOT_ENDPOINT, VendorId,
 };
+#[cfg(any(feature = "controller", feature = "self-update"))]
+pub use id::NodeId;
 #[cfg(feature = "controller")]
-pub use id::{GroupId, NodeId, SubscriptionId};
+pub use id::{GroupId, SubscriptionId};
 pub use identity::{
     Attestation, INVALID_PASSCODES, MATTER_PORT, MAX_DISCRIMINATOR, MAX_PASSCODE,
     MAX_VERIFIER_ITERATIONS, MAX_VERIFIER_SALT_LEN, MIN_VERIFIER_ITERATIONS, MIN_VERIFIER_SALT_LEN,
@@ -246,11 +250,22 @@ pub use status::Status;
 #[cfg(feature = "std")]
 pub use storage::{DirectoryStorage, MemoryStorage};
 pub use storage::{Storage, StorageError};
-#[cfg(all(feature = "controller", feature = "std"))]
+#[cfg(feature = "self-update")]
+pub use self_update::{
+    AppliedUpdate, ApplyAnswer, FetchEnd, ImageCheck, ImageSink, ImageWriteError, ProviderAnswer,
+    Released,
+    SelfUpdate, StateReason, UpdateOffer, UpdateProvider,
+};
+#[cfg(all(
+    any(feature = "controller", feature = "self-update"),
+    feature = "std"
+))]
 pub use update::FileImage;
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "controller", feature = "self-update"))]
 pub use update::{
     DeviceFirmware, DigestAlgorithm, ImageDigest, ImageFault, ImageHeader, ImageReadError,
-    ImageSource, RequestorState, UpdateEnd, UpdateRequest, UpdateStep, UpdateTiming,
+    ImageSource, RequestorState,
 };
+#[cfg(feature = "controller")]
+pub use update::{UpdateEnd, UpdateRequest, UpdateStep, UpdateTiming};
 pub use value::{Kind, Value, ValueError};

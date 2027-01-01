@@ -97,14 +97,15 @@ id! {
     ProductId(u16), "0x{:04X}"
 }
 
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "controller", feature = "self-update"))]
 id! {
     /// Node id of a node within a fabric (64 bits).
     ///
     /// A controller gives every device it commissions an operational node id
-    /// ([`NodeId::is_operational`]) and addresses the device by it afterwards.
+    /// ([`NodeId::is_operational`]) and addresses the device by it afterwards. A node that
+    /// updates itself names the providers of its updates by it.
     ///
-    /// Part of the controller contract: the type exists with the feature `controller` only.
+    /// The type exists with the feature `controller` or `self-update` only.
     NodeId(u64), "0x{:016X}"
 }
 
@@ -132,7 +133,7 @@ id! {
 /// The root endpoint of every node; it carries the node-wide utility clusters.
 pub const ROOT_ENDPOINT: EndpointId = EndpointId::new(0);
 
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "controller", feature = "self-update"))]
 impl NodeId {
     /// The smallest operational node id.
     pub const MIN_OPERATIONAL: NodeId = NodeId(0x0000_0000_0000_0001);

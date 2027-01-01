@@ -18,13 +18,18 @@ std = ["thiserror/std"]
 # `Engine::controller`. Off by default, so that a product without the controller role is built
 # exactly as it was before the contract existed; the controller role crate turns it on.
 controller = []
+# The contract of a node that updates itself: the `self_update` module, its events and
+# `Running::self_update`, and the part of the `update` module that reads an image file. Off
+# by default, so that a product without it is built exactly as it was before the contract
+# existed.
+self-update = []
 # The in-memory fake engine and the `block_on` helper that product crates test against, and
 # the contract suites every engine implementation runs, with the fake controller engine and
 # the controller suite, for which it implies `controller`. It implies `std`: the fake engine is
 # `Send + Sync` and needs a lock, which the facade has no runtime-free, standard-library-free
 # source for. It brings SHA-256, with which the fake controller checks the digests of update
 # images as a real engine does and the test images are built; no product code is built with it.
-testing = ["std", "controller", "dep:sha2"]
+testing = ["std", "controller", "self-update", "dep:sha2"]
 
 [dependencies]
 thiserror = { workspace = true }

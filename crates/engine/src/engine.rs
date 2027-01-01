@@ -128,6 +128,11 @@
 //!   connection of the host that the node did not make is never changed or removed. A node
 //!   that was given nothing says [`HostWifiSetup::Off`].
 //!
+//! - **A node takes updates of its own software only when its engine was told so.** What
+//!   such a node does is in the `self_update` module, which exists with the feature
+//!   `self-update`; a node that was not told is in every respect the node it was before
+//!   engines knew of updates.
+//!
 //! [`EndpointDescription::initial_values`]: crate::EndpointDescription::initial_values
 //! [`EndpointDescription::groups`]: crate::EndpointDescription::groups
 //! [`EndpointDescription::tags`]: crate::EndpointDescription::tags
@@ -425,6 +430,19 @@ pub trait Running: Send + Sync {
         Box::pin(async { Ok(HostWifiState::OFF) })
     }
 
+    /// The side of the node that takes updates of its own software, or `None` when the
+    /// engine was not told that the node does.
+    ///
+    /// The default is `None`: an engine that takes no updates needs no change, and neither
+    /// does a product that never asks. What a node with it does, and that a node without
+    /// it is the node it always was, is in the [`self_update`](crate::self_update) module.
+    ///
+    /// The method exists with the feature `self-update` only.
+    #[cfg(feature = "self-update")]
+    fn self_update(&self) -> Option<&dyn crate::self_update::SelfUpdate> {
+        None
+    }
+
     /// The limits of the engine; the same as [`Engine::capabilities`].
     fn capabilities(&self) -> Capabilities;
 
@@ -570,6 +588,20 @@ pub enum Event {
     FabricAdded(FabricInfo),
     /// The node left a fabric.
     FabricRemoved(FabricIndex),
+    /// A node that provides updates announced itself to this node. It is kept nowhere: a
+    /// product that wants to ask it does so with
+    /// [`SelfUpdate::ask_provider`](crate::self_update::SelfUpdate::ask_provider).
+    ///
+    /// The event exists with the feature `self-update` only.
+    #[cfg(feature = "self-update")]
+    UpdateProviderAnnounced(crate::self_update::UpdateProvider),
+    /// The default providers of the node's fabrics are other ones than before: an
+    /// administrator wrote its fabric's, or a fabric with one was removed.
+    /// [`SelfUpdate::providers`](crate::self_update::SelfUpdate::providers) lists them.
+    ///
+    /// The event exists with the feature `self-update` only.
+    #[cfg(feature = "self-update")]
+    UpdateProvidersChanged,
     /// The node stopped; no further event follows.
     Stopped(StopReason),
 }

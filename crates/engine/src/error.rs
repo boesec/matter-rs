@@ -24,7 +24,8 @@ use crate::storage::StorageError;
 /// instead of re-exporting it.
 ///
 /// The variants of the controller contract (from `InvalidRequest` to
-/// `UpdateNotCancellable`) exist with the feature `controller` only.
+/// `UpdateNotCancellable`) exist with the feature `controller` only, `ProviderUnreachable`
+/// and `InvalidUpdateState` with the feature `self-update` only.
 ///
 /// The variants grow with the facade. New variants are not a breaking change for callers because
 /// the enum is non-exhaustive. Messages never contain attribute values or secrets, only ids.
@@ -250,6 +251,17 @@ pub enum Error {
     #[cfg(feature = "controller")]
     #[error("node {0} is applying its update already")]
     UpdateNotCancellable(NodeId),
+    /// A node that provides updates did not answer: it is not on the network, or it did
+    /// not take the message.
+    #[cfg(feature = "self-update")]
+    #[error("the update provider {0} cannot be reached")]
+    ProviderUnreachable(crate::self_update::UpdateProvider),
+
+    /// A state of an update that a node cannot report of itself.
+    #[cfg(feature = "self-update")]
+    #[error("a node cannot report the update state {0}")]
+    InvalidUpdateState(crate::update::RequestorState),
+
     /// The storage failed.
     #[error("storage error")]
     Storage(#[from] StorageError),

@@ -96,11 +96,14 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+#[cfg(feature = "controller")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+#[cfg(feature = "controller")]
 use core::time::Duration;
 
+#[cfg(feature = "controller")]
 use crate::controller::PeerStatus;
 use crate::engine::BoxFuture;
 use crate::id::{ProductId, VendorId};
@@ -959,6 +962,7 @@ impl Fields {
     }
 }
 
+#[cfg(feature = "controller")]
 /// How long the engine waits for a device during an update.
 ///
 /// A device takes its time: it asks the provider when it sees fit after an announcement, may
@@ -981,6 +985,7 @@ pub struct UpdateTiming {
     pub extensions: u8,
 }
 
+#[cfg(feature = "controller")]
 impl Default for UpdateTiming {
     /// 15 minutes for the question, 5 minutes of silence while the image is fetched, 30
     /// minutes to apply, 2 extensions.
@@ -994,6 +999,7 @@ impl Default for UpdateTiming {
     }
 }
 
+#[cfg(feature = "controller")]
 /// One update of one node: the image and the version it must be.
 #[derive(Clone)]
 pub struct UpdateRequest {
@@ -1009,6 +1015,7 @@ pub struct UpdateRequest {
     pub timing: UpdateTiming,
 }
 
+#[cfg(feature = "controller")]
 impl UpdateRequest {
     /// An update to `version` with `image`, without a digest for the file and with the
     /// default timing.
@@ -1023,6 +1030,7 @@ impl UpdateRequest {
     }
 }
 
+#[cfg(feature = "controller")]
 impl fmt::Debug for UpdateRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UpdateRequest")
@@ -1034,6 +1042,7 @@ impl fmt::Debug for UpdateRequest {
     }
 }
 
+#[cfg(feature = "controller")]
 /// The steps of an update, in the order they are taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
@@ -1054,6 +1063,7 @@ pub enum UpdateStep {
     Applying,
 }
 
+#[cfg(feature = "controller")]
 impl UpdateStep {
     /// Every step, in order.
     pub const ALL: [Self; 7] = [
@@ -1087,6 +1097,7 @@ impl UpdateStep {
     }
 }
 
+#[cfg(feature = "controller")]
 impl fmt::Display for UpdateStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
@@ -1167,6 +1178,7 @@ impl fmt::Display for RequestorState {
     }
 }
 
+#[cfg(feature = "controller")]
 /// How an update ended.
 ///
 /// Only [`Updated`](Self::Updated) is a success. After every other end the same update can be
@@ -1231,6 +1243,7 @@ pub enum UpdateEnd {
     Interrupted,
 }
 
+#[cfg(feature = "controller")]
 impl UpdateEnd {
     /// Whether the device runs the version that was asked for.
     #[must_use]
@@ -1258,6 +1271,7 @@ impl UpdateEnd {
     }
 }
 
+#[cfg(feature = "controller")]
 impl fmt::Display for UpdateEnd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
