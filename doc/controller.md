@@ -26,7 +26,7 @@ ecosystem already has, lets another ecosystem join a device of its own, and show
 the other administrators of a device: see
 [Sharing a device with another ecosystem](#sharing-a-device-with-another-ecosystem).
 
-The controller is experimental: its interfaces may change.
+Until version 1.0 the interfaces of the controller may change between releases.
 
 (For pairing the bridge with ecosystems such as Home Assistant or Alexa, see
 [Pairing with controllers](controllers.md).)

@@ -2,7 +2,11 @@
 
 A Matter bridge and controller written in Rust.
 
-> **Status: pre-release.** The bridge (release 1) is usable for testing and in pre-release; live acceptance with the smart-home ecosystems is still ongoing. Interfaces, including the config schema and the MQTT contract, may still change before the first release; the controller (release 2) is experimental: it commissions Matter devices, keeps their state, shows them on MQTT and bridges them on to the ecosystems the node is paired with, see [`doc/controller.md`](doc/controller.md).
+> **Status: 0.5.0, the first release.** The bridge and the controller are usable and run daily in
+> a home with Alexa, Google Home, Apple Home and Home Assistant
+> ([what was seen with each](doc/controllers.md)). Until 1.0 the interfaces, including the config
+> schema and the MQTT contract, may still change between releases. matter-rs is not certified: an
+> ecosystem may show it as a test device.
 
 ## What it is
 
@@ -26,8 +30,8 @@ profiles for small targets.
 
 The engine is pinned to one git revision of rs-matter (0.5.1 plus the unreleased changes up to that
 commit) in the workspace manifest; only the crate `matter-rs-engine-rsmatter` depends on it. The
-revision comes from a [fork](https://github.com/boesec/rs-matter) with one small addition, a larger
-session table for the controller, until upstream has it. That
+revision comes from a [fork](https://github.com/boesec/rs-matter) that carries fixes and additions,
+such as larger session tables and group messages, until upstream has them. That
 crate runs rs-matter on a dedicated thread, binds a dual-stack UDP socket so that IPv4 works on
 Windows too, announces the node with rs-matter's built-in mDNS responder, keeps rs-matter's state
 in the same directory as the product's, and turns commands and writes from Matter clients into
@@ -41,20 +45,22 @@ and a `no_std` path to embedded devices.
 How the crates fit together, who may depend on whom and which conventions every crate follows is
 described in [ARCHITECTURE.md](ARCHITECTURE.md).
 
-### Planned releases
+### What there is, and what comes later
 
-| Release | Content |
+| Part | State |
 |---|---|
-| Bridge | A commissionable Matter bridge with bridged devices over IP, fed through the MQTT adapter, configured by file, running as a systemd service or container on Linux and in the foreground on Linux and Windows. |
-| UI | An optional web UI for configuration that writes the same config file. |
-| Controller | Commission and control Matter devices and expose them through adapters such as MQTT. |
-| Later | A microcontroller port, OTA updates, more device types and adapters. |
+| Bridge | Devices from MQTT, or from a program of your own, as Matter devices over IP; configured by file, as a systemd service or container on Linux and in the foreground on Linux and Windows. |
+| Controller | Commissions Matter devices over the network, Bluetooth and Thread, shows them on MQTT, bridges them on to the ecosystems, groups them, shares them with other ecosystems and updates their firmware: [`doc/controller.md`](doc/controller.md). |
+| Web UI | Optional, in a build of your own with the feature `ui`; not in the release packages: [`doc/ui.md`](doc/ui.md). |
+| Updates of matter-rs itself | Over Matter with signed images, off until switched on: [`doc/self-update.md`](doc/self-update.md). |
+| Later | A microcontroller port, more device types and adapters. |
 
 ### Not a goal
 
 - **Certification.** matter-rs uses the test vendor id `0xFFF1` and test attestation
   certificates. The design does not prevent certification later.
-- **Thread radio.** Thread devices are reached through an external border router.
+- **A Thread stack of our own.** Thread devices are reached through a border router: one that is
+  there already, or OpenThread's agent with a radio of this machine.
 - **Native plugins loaded at run time.** Adapters are Rust crates selected at compile time.
 
 ## Building
@@ -328,7 +334,7 @@ that is off by default.
 Which ecosystems were tried with the bridge, and what each one showed, is in
 [`doc/controllers.md`](doc/controllers.md).
 
-**The controller (experimental).** A build with the Cargo feature `role-controller` and
+**The controller.** A build with the Cargo feature `role-controller` and
 `mode = "controller"` in the configuration is the bridge and, on the same node, a Matter
 controller with a fabric of its own. `matter-rs nodes discover|commission|list|show|label|remove`
 operates it through a local socket in the state directory, the management API offers the same
