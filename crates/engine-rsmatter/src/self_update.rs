@@ -467,16 +467,28 @@ impl<'a> Requestor<'a> {
         applied: &AppliedUpdate,
     ) -> Result<(), Error> {
         let target = self.reach(ctx, applied.provider).await?;
-        target
+        match target
             .notify_applied(self.matter, ctx.crypto(), &applied.token, applied.version)
             .await
-            .map_err(|error| {
+        {
+            Ok(()) => Ok(()),
+            Err(error) if is_silence(&error) => {
                 log::debug!(
                     "the update provider {} was not told of the new version: {error:?}",
                     applied.provider
                 );
-                Error::ProviderUnreachable(applied.provider)
-            })
+                Err(Error::ProviderUnreachable(applied.provider))
+            }
+            // It was reached and does not want to know: it may have ended the update when
+            // it saw the new version itself. Saying it again changes nothing.
+            Err(error) => {
+                log::info!(
+                    "the update provider {} took no message about the new version: {error:?}",
+                    applied.provider
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Fetches the image of `offer` into `sink`. `progress` is told how many percent of

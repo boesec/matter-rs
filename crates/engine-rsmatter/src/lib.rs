@@ -1052,7 +1052,11 @@
 //!   over CASE, for its node id, on the provider cluster of the root endpoint and nothing
 //!   else. The entry is kept in memory and is removed when the update ends, whatever its end,
 //!   and at every start of the controller, should one have reached the storage with the
-//!   fabric. A device without it is not answered "not available" but refused by the node's
+//!   fabric. There is one exception: an update that ended because the controller saw the new
+//!   version leaves the device its entry until it has said so itself, for ten minutes at most.
+//!   A device that watches its new version first says it a minute or two later. All it gets
+//!   meanwhile is "not available"; the next update that ends like this, forgetting the
+//!   device, the loss of the fabric and the stop of the controller end it early. A device without it is not answered "not available" but refused by the node's
 //!   access control, as for every other cluster.
 //! - **Checks before anything is offered.** The engine reads the file once in full, in
 //!   pieces of at most `MAX_READ_LEN` bytes: the header (the facade's own reader,

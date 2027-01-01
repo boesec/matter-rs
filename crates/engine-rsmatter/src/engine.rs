@@ -75,6 +75,9 @@ pub struct RsMatterEngine {
     controller_subscriptions: usize,
     #[cfg(feature = "controller")]
     busy_retry: crate::controller::commission::BusyRetry,
+    /// How long a device the controller updated may still say that it is.
+    #[cfg(feature = "controller")]
+    notice_grace: std::time::Duration,
     #[cfg(feature = "ble-transport")]
     radio: Option<Arc<dyn crate::ble::Radio>>,
     #[cfg(feature = "ble-transport")]
@@ -126,6 +129,8 @@ impl RsMatterEngine {
             controller_subscriptions: crate::controller::DEFAULT_CONTROLLER_SUBSCRIPTIONS,
             #[cfg(feature = "controller")]
             busy_retry: crate::controller::commission::BusyRetry::default(),
+            #[cfg(feature = "controller")]
+            notice_grace: crate::controller::update::NOTICE_GRACE,
             #[cfg(feature = "ble-transport")]
             radio: None,
             #[cfg(feature = "ble-transport")]
@@ -293,6 +298,14 @@ impl RsMatterEngine {
         times: crate::controller::bluetooth::BluetoothTimes,
     ) -> Self {
         self.bluetooth_times = times;
+        self
+    }
+
+    /// Sets how long a device the controller updated may still say that it is. For
+    /// in-process tests, which cannot wait for ten minutes.
+    #[cfg(all(test, feature = "controller"))]
+    pub(crate) fn with_notice_grace(mut self, grace: std::time::Duration) -> Self {
+        self.notice_grace = grace;
         self
     }
 
@@ -490,6 +503,8 @@ impl Engine for RsMatterEngine {
                     requestor: self.requestor.clone(),
                     #[cfg(feature = "controller")]
                     busy_retry: self.busy_retry,
+                    #[cfg(feature = "controller")]
+                    notice_grace: self.notice_grace,
                     #[cfg(feature = "ble-transport")]
                     radio: self.radio.clone(),
                     #[cfg(feature = "ble-transport")]

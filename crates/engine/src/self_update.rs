@@ -310,12 +310,14 @@ pub trait SelfUpdate: Send + Sync {
         target_version: Option<u32>,
     ) -> BoxFuture<'_, Result<(), Error>>;
 
-    /// Tells the provider of an update that the node runs its version now.
+    /// Tells the provider of an update that the node runs its version now. A provider that
+    /// was reached and refused the message has nothing to be told: that is no error, and
+    /// telling it again would change nothing.
     ///
     /// # Errors
     ///
     /// As [`ask_provider`](SelfUpdate::ask_provider), and
-    /// [`Error::ProviderUnreachable`] as well for a provider that did not take the message.
+    /// [`Error::ProviderUnreachable`] as well for a provider that did not answer.
     fn notify_applied(&self, applied: AppliedUpdate) -> BoxFuture<'_, Result<(), Error>>;
 }
 

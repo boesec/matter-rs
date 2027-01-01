@@ -26,8 +26,15 @@
 //! store the fabric meanwhile and the process end before the update does, the entry that
 //! comes back with the fabric is removed when the controller starts.
 //!
+//! An update ends when the device is seen to run the new version, and a device may say so
+//! itself only later, once it is sure that the new version stays. So that it can, a device
+//! that was updated and has not said so yet keeps its entry a while longer ([`Late`]): until
+//! it has, and for [`NOTICE_GRACE`] at most. Nothing is offered or sent to it on the
+//! strength of that. One device at most is waited for like this, and [`watch`] ends it.
+//!
 //! Timers: the task of an update sleeps on a timer of its own while it waits for the
-//! device, one entry of the timer queue (see [`super::MAX_TIMERS`]). What it asks the device
+//! device, and [`watch`] on another while a device may still say that it is updated,
+//! each one entry of the timer queue (see [`super::MAX_TIMERS`]). What it asks the device
 //! meanwhile runs in a slot like every other request.
 
 use std::cell::{Cell, RefCell};
@@ -91,6 +98,11 @@ const MAX_VERSION_TEXT: usize = 64;
 /// not said so itself.
 const APPLY_POLL: Duration = Duration::from_secs(5);
 
+/// How long a device that runs the version of its update may still say so itself. A device
+/// that watches its new version for a minute or two first, and comes back when it did not
+/// reach this node at once, is well within it.
+pub(crate) const NOTICE_GRACE: Duration = Duration::from_secs(10 * 60);
+
 /// After how many pieces of an image that is checked the task lets the thread do other
 /// things: about a megabyte.
 const PIECES_PER_TURN: u32 = 256;
@@ -142,14 +154,30 @@ struct Slot {
     stop_transfer: Rc<Signal>,
     /// Whether the device was told to apply the image: the update cannot be taken back.
     applying: Rc<Cell<bool>>,
+    /// Whether the controller forgot the node meanwhile.
+    forgotten: bool,
     offer: Option<Offer>,
+}
+
+/// A device that was updated and has not said so itself yet.
+struct Late {
+    fabric: NonZeroU8,
+    node: NodeId,
+    token: [u8; TOKEN_LEN],
+    /// Until when it may.
+    until: Instant,
 }
 
 /// The update of the controller that is in progress, if one is: what the provider cluster
 /// and the transfer answer from.
-#[derive(Default)]
 pub(crate) struct Updates {
     slot: RefCell<Option<Slot>>,
+    /// The device of the last update, while it may still say that it is applied.
+    late: RefCell<Option<Late>>,
+    /// How long it may.
+    grace: Duration,
+    /// Given whenever `late` is another one.
+    late_changed: Notice,
     /// Given whenever the device did something with the offer.
     moved: Notice,
     begun: Cell<u64>,
@@ -166,11 +194,25 @@ pub(crate) struct Begun {
     /// Whether the device was told to apply the image. Shared with the slot, so that the
     /// task reads it while it looks at the offer.
     applying: Rc<Cell<bool>>,
+    /// Whether the update ended with the device running its version.
+    updated: Cell<bool>,
 }
 
 impl Updates {
     pub(crate) fn new() -> Self {
-        Self::default()
+        Self::with_grace(NOTICE_GRACE)
+    }
+
+    /// As [`new`](Self::new), for devices that may say for `grace` that they are updated.
+    pub(crate) fn with_grace(grace: Duration) -> Self {
+        Self {
+            slot: RefCell::new(None),
+            late: RefCell::new(None),
+            grace,
+            late_changed: Notice::new(),
+            moved: Notice::new(),
+            begun: Cell::new(0),
+        }
     }
 
     /// Begins the update of `node`, when none is in progress.
@@ -186,6 +228,7 @@ impl Updates {
             cancel: Rc::new(Signal::new()),
             interrupt: Rc::new(Signal::new()),
             applying: Rc::new(Cell::new(false)),
+            updated: Cell::new(false),
         };
         *slot = Some(Slot {
             id,
@@ -194,6 +237,7 @@ impl Updates {
             interrupt: Rc::clone(&begun.interrupt),
             stop_transfer: Rc::new(Signal::new()),
             applying: Rc::clone(&begun.applying),
+            forgotten: false,
             offer: None,
         });
         Ok(begun)
@@ -216,22 +260,82 @@ impl Updates {
         }
     }
 
-    /// The controller's fabric is gone: the update in progress ends.
+    /// The controller's fabric is gone: the update in progress ends, and nobody is waited
+    /// for.
     pub(crate) fn interrupt(&self) {
+        self.stop_waiting();
         if let Some(slot) = &*self.slot.borrow() {
             slot.interrupt.raise();
             slot.stop_transfer.raise();
         }
     }
 
-    /// Takes the update `id` out: nothing is offered and nothing is sent any more.
-    fn end(&self, id: u64) {
+    /// Takes the update `begun` out: nothing is offered and nothing is sent any more. A
+    /// device that runs the version of the update may still say so for a while, unless it
+    /// has already.
+    fn end(&self, begun: &Begun) {
         let mut slot = self.slot.borrow_mut();
-        if slot.as_ref().is_some_and(|slot| slot.id == id)
+        if slot.as_ref().is_some_and(|slot| slot.id == begun.id)
             && let Some(slot) = slot.take()
         {
             slot.stop_transfer.raise();
+            if let Some(offer) = slot.offer
+                && begun.updated.get()
+                && !slot.forgotten
+                && offer.applied.is_none()
+            {
+                *self.late.borrow_mut() = Some(Late {
+                    fabric: offer.fabric,
+                    node: slot.node,
+                    token: offer.token,
+                    until: after(Instant::now(), self.grace),
+                });
+                self.late_changed.notify();
+            }
         }
+    }
+
+    /// Nobody is waited for any more.
+    pub(crate) fn stop_waiting(&self) {
+        *self.late.borrow_mut() = None;
+        self.late_changed.notify();
+    }
+
+    /// `node` is not the controller's any more: it is not waited for, now or at the end of
+    /// an update of it.
+    pub(crate) fn forget(&self, node: NodeId) {
+        if let Some(slot) = self.slot.borrow_mut().as_mut()
+            && slot.node == node
+        {
+            slot.forgotten = true;
+        }
+        if self.late_node() == Some(node) {
+            self.stop_waiting();
+        }
+    }
+
+    /// The device that may still say that it is updated.
+    fn late_node(&self) -> Option<NodeId> {
+        self.late.borrow().as_ref().map(|late| late.node)
+    }
+
+    /// Until when a device may still say that it is updated, when there is one. One whose
+    /// time is over at `now` is not waited for any more.
+    fn late_until(&self, now: Instant) -> Option<Instant> {
+        let mut late = self.late.borrow_mut();
+        late.take_if(|late| late.until <= now);
+        late.as_ref().map(|late| late.until)
+    }
+
+    /// Whether `node` has business with the provider cluster: the device of the update that
+    /// is offered, and the one that may still say that it is updated.
+    fn lets_in(&self, node: u64) -> bool {
+        self.late_node().is_some_and(|late| late.raw() == node)
+            || self
+                .slot
+                .borrow()
+                .as_ref()
+                .is_some_and(|slot| slot.node.raw() == node && slot.offer.is_some())
     }
 
     /// Looks at the update `id`, or changes it; `None` when it is not the one in progress.
@@ -343,6 +447,19 @@ impl Updates {
 
     /// Takes `NotifyUpdateApplied`.
     fn applied(&self, requestor: OtaRequestorId, token: &[u8], software_version: u32) {
+        let said = self.late.borrow_mut().take_if(|late| {
+            late.fabric == requestor.fab_idx
+                && late.node.raw() == requestor.node_id
+                && late.token == token
+        });
+        if let Some(late) = said {
+            log::debug!(
+                "node {} says that its update is applied: version {software_version}",
+                late.node
+            );
+            self.late_changed.notify();
+            return;
+        }
         let mut slot = self.slot.borrow_mut();
         let Some(slot) = Self::offer_of(&mut slot, requestor.fab_idx, requestor.node_id, true)
         else {
@@ -581,12 +698,28 @@ impl BdxHandler for Download<'_> {
 /// the provider cluster and nothing else: what an update left behind, or what came back
 /// with a fabric that was stored during one.
 pub(crate) fn revoke(matter: &Matter<'_>, fabric: NonZeroU8) {
+    revoke_unless(matter, fabric, |_| false);
+}
+
+/// As [`revoke`], except for the nodes `updates` has business with.
+pub(crate) fn sweep(matter: &Matter<'_>, fabric: NonZeroU8, updates: &Updates) {
+    revoke_unless(matter, fabric, |node| updates.lets_in(node));
+}
+
+fn revoke_unless(matter: &Matter<'_>, fabric: NonZeroU8, stays: impl Fn(u64) -> bool) {
+    let over = |entry: &AclEntry| {
+        let stays = entry
+            .subjects()
+            .into_option()
+            .is_some_and(|nodes| !nodes.is_empty() && nodes.iter().all(|node| stays(*node)));
+        is_grant(entry) && !stays
+    };
     matter.with_state(|state| {
         let Ok(fabric) = state.fabrics.fabric_mut(fabric) else {
             return;
         };
         loop {
-            let found = fabric.acl_iter().position(is_grant);
+            let found = fabric.acl_iter().position(over);
             let Some(index) = found else {
                 break;
             };
@@ -649,9 +782,27 @@ impl<'t, C> Ticket<'t, C> {
 impl<C> Drop for Ticket<'_, C> {
     fn drop(&mut self) {
         let controller = self.link.controller;
-        controller.updates.end(self.begun.id);
+        controller.updates.end(&self.begun);
         if let Some(fabric) = controller.hidden_fabric() {
-            revoke(self.link.matter, fabric);
+            sweep(self.link.matter, fabric, &controller.updates);
+        }
+    }
+}
+
+/// Takes the access of a device that may still say that it is updated away again, when it
+/// has said so and when its time is over; never completes.
+pub(crate) async fn watch<C>(link: Link<'_, C>) {
+    let updates = &link.controller.updates;
+    loop {
+        let until = updates.late_until(Instant::now());
+        if let Some(fabric) = link.controller.hidden_fabric() {
+            sweep(link.matter, fabric, updates);
+        }
+        match until {
+            Some(until) if until < Instant::MAX => {
+                select(Timer::at(until), updates.late_changed.wait()).await;
+            }
+            _ => updates.late_changed.wait().await,
         }
     }
 }
@@ -772,6 +923,10 @@ pub(crate) async fn run<C: Crypto>(
     let end = match run.steps().await? {
         Ok(end) | Err(end) => end,
     };
+    ticket
+        .begun
+        .updated
+        .set(matches!(end, UpdateEnd::Updated { .. }));
     log::info!("the update of node {} ended: {end}", ticket.node);
     Ok(end)
 }
@@ -1249,6 +1404,11 @@ impl<C: Crypto> Run<'_, '_, C> {
         let Ok(fabric) = self.link.controller.fabric_index() else {
             return Ok(Err(UpdateEnd::Interrupted));
         };
+        // The device that is updated again has its entry from now on for this update.
+        if self.updates().late_node() == Some(self.node()) {
+            self.updates().stop_waiting();
+            sweep(self.link.matter, fabric, self.updates());
+        }
         grant(self.link.matter, fabric, self.node())?;
         self.make_offer(fabric, &device.firmware, &header)?;
         Ok(self.follow(&device, timing).await)
@@ -1405,7 +1565,7 @@ mod tests {
             !is_offered(&updates, NODE.raw(), 0xFFF1, 0x8000, 1),
             "an update whose image is still checked offers nothing"
         );
-        updates.end(begun.id);
+        updates.end(&begun);
         assert!(!is_offered(&updates, NODE.raw(), 0xFFF1, 0x8000, 1));
     }
 
@@ -1452,7 +1612,7 @@ mod tests {
             OtaQueryOutcome::NotAvailable
         );
 
-        updates.end(begun.id);
+        updates.end(&begun);
         assert!(
             !is_offered(&updates, NODE.raw(), 0xFFF1, 0x8000, 1),
             "after the update has ended"

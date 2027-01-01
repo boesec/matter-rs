@@ -898,6 +898,15 @@ impl Fixture {
         Self::with(RsMatterEngine::new().with_controller_subscriptions(subscriptions))
     }
 
+    /// A fixture whose controller lets a device it updated say so for `grace`.
+    pub(crate) fn waiting_for_notices(grace: Duration) -> Self {
+        Self::with(
+            RsMatterEngine::new()
+                .with_controller_subscriptions(SUBSCRIPTIONS)
+                .with_notice_grace(grace),
+        )
+    }
+
     /// A fixture whose controller comes back to a busy device as `retry` says.
     pub(crate) fn coming_back(retry: crate::controller::commission::BusyRetry) -> Self {
         Self::with(RsMatterEngine::new().with_busy_retry(retry))
@@ -1059,6 +1068,18 @@ impl UpdatingLight {
     /// How many bytes of an image the light fetched in all.
     pub(crate) fn fetched(&self) -> u64 {
         self.script.fetched()
+    }
+
+    /// Makes the light say that it is updated only when it is let
+    /// ([`say_updated`](Self::say_updated)), as a device does that watches its new version
+    /// first.
+    pub(crate) fn hold_notice(&self) {
+        self.script.hold_notice();
+    }
+
+    /// Lets the light say that it is updated, once; whether the controller's node took it.
+    pub(crate) fn say_updated(&self) -> bool {
+        self.script.say_updated(NODE_TIMEOUT)
     }
 
     /// The light asks the controller's node for an update: what it is told.

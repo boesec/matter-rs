@@ -89,6 +89,13 @@ struct Inner {
     answer: Option<Answer>,
     restart: Option<Restart>,
     applied: Option<Applied>,
+    /// Whether the device tells its provider only when the test lets it, and not as soon
+    /// and as often as it can.
+    holds: bool,
+    /// The test lets it, once.
+    say: bool,
+    /// Whether the provider took it then.
+    told: Option<bool>,
     /// How many bytes of an image the device fetched in all.
     fetched: u64,
 }
@@ -160,6 +167,42 @@ impl Script {
             .wait_timeout_while(inner, patience, |inner| inner.restart.is_none())
             .unwrap_or_else(PoisonError::into_inner);
         inner.restart.take()
+    }
+
+    /// Makes the device tell its provider that it is updated only when the test lets it.
+    pub(crate) fn hold_notice(&self) {
+        self.lock().holds = true;
+    }
+
+    /// Lets a device that holds its notice tell its provider that it is updated, once, and
+    /// returns whether the provider took it.
+    ///
+    /// # Panics
+    ///
+    /// When the device does not get to it within `timeout`.
+    pub(crate) fn say_updated(&self, timeout: Duration) -> bool {
+        let mut inner = self.lock();
+        inner.told = None;
+        inner.say = true;
+        let (mut inner, _) = self
+            .changed
+            .wait_timeout_while(inner, timeout, |inner| inner.told.is_none())
+            .unwrap_or_else(PoisonError::into_inner);
+        inner
+            .told
+            .take()
+            .unwrap_or_else(|| panic!("the device said nothing within {timeout:?}"))
+    }
+
+    /// Whether the device tells its provider now.
+    fn says(&self) -> bool {
+        let mut inner = self.lock();
+        !inner.holds || std::mem::take(&mut inner.say)
+    }
+
+    fn told(&self, taken: bool) {
+        self.lock().told = Some(taken);
+        self.changed.notify_all();
     }
 
     /// How many bytes of an image the device fetched in all.
@@ -475,13 +518,14 @@ impl<'a> Device<'a> {
         let mut applied = script.take_applied();
         let mut known = None;
         loop {
-            if let Some(done) = &applied {
+            if let Some(done) = applied.as_ref().filter(|_| script.says()) {
                 // Back with the image applied: the provider is told, as soon as it is
                 // reached.
                 let told = done
                     .provider
                     .notify_applied(self.matter, ctx.crypto(), &done.token, done.version)
                     .await;
+                script.told(told.is_ok());
                 match told {
                     Ok(()) => applied = None,
                     Err(error) => log::debug!("the provider was not told yet: {error:?}"),

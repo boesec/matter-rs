@@ -16,10 +16,10 @@ use matter_rs_engine::contract::{
     DEFAULT_PASSCODE, ProviderUnderTest, SelfUpdateFixture, block_on_within,
 };
 use matter_rs_engine::{
-    Attestation, AttributeId, AttributeOutcome, AttributePath, AttributeWrite, ClusterId,
-    ConcreteAttributePath, ControllerIdentity, ControllerRunning, Engine, Error, ImageHeader,
-    MemoryStorage, NodeId, NodeRole, PairingTarget, ROOT_ENDPOINT, RequestorState, Running, Secret,
-    Storage, UpdateEnd, UpdateProvider, UpdateRequest, Value,
+    AppliedUpdate, Attestation, AttributeId, AttributeOutcome, AttributePath, AttributeWrite,
+    ClusterId, ConcreteAttributePath, ControllerIdentity, ControllerRunning, Engine, Error,
+    ImageHeader, MemoryStorage, NodeId, NodeRole, PairingTarget, ROOT_ENDPOINT, RequestorState,
+    Running, Secret, Storage, UpdateEnd, UpdateProvider, UpdateRequest, Value,
 };
 
 use crate::contract_on_rsmatter::{SharedEngine, identity, network};
@@ -399,6 +399,37 @@ fn a_node_that_takes_no_updates_lists_and_stores_nothing_of_them() {
     );
     assert_eq!(admin.device_types(), [ROOT_NODE, OTA_REQUESTOR]);
     assert_eq!(admin.node_state(), Some(RequestorState::Idle));
+    stop(&*node);
+}
+
+/// A provider that answers that it does not want to hear of the new version was reached: it
+/// may have ended the update when it saw the version itself. That is no reason to tell it
+/// again, unlike a provider that is not there.
+#[test]
+fn a_provider_that_takes_no_notice_of_the_new_version_was_told() {
+    let engine = taking_updates();
+    let node = start(&engine, Arc::new(MemoryStorage::new()));
+    let admin = Provider::new(Arc::clone(&engine));
+    let provider = admin.join(&*node);
+    let updates = node.self_update().expect("the node takes updates");
+    let applied = |provider| AppliedUpdate {
+        provider,
+        token: vec![1; 8],
+        version: 2,
+    };
+    // No update of the node is in progress, so it has no access to the provider.
+    assert_eq!(
+        block_on_within(updates.notify_applied(applied(provider)), TIMEOUT),
+        Ok(())
+    );
+    let nobody = UpdateProvider {
+        node: NodeId::new(0x77),
+        ..provider
+    };
+    assert_eq!(
+        block_on_within(updates.notify_applied(applied(nobody)), TIMEOUT),
+        Err(Error::ProviderUnreachable(nobody))
+    );
     stop(&*node);
 }
 

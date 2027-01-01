@@ -174,6 +174,9 @@ pub(crate) struct NodeConfig {
     /// How a commissioning comes back to a device that is busy.
     #[cfg(feature = "controller")]
     pub(crate) busy_retry: crate::controller::commission::BusyRetry,
+    /// How long a device the controller updated may still say that it is.
+    #[cfg(feature = "controller")]
+    pub(crate) notice_grace: std::time::Duration,
     /// The Bluetooth radio of the controller, when the product gave it one.
     #[cfg(feature = "ble-transport")]
     pub(crate) radio: Option<Arc<dyn crate::ble::Radio>>,
@@ -375,6 +378,8 @@ fn run_node(
         requestor,
         #[cfg(feature = "controller")]
         busy_retry,
+        #[cfg(feature = "controller")]
+        notice_grace,
         #[cfg(feature = "ble-transport")]
         radio,
         #[cfg(feature = "ble-transport")]
@@ -560,7 +565,7 @@ fn run_node(
     // the cluster answers from the update in progress, and is listed on the root endpoint
     // only while the controller is started.
     #[cfg(feature = "controller")]
-    let updates = Rc::new(crate::controller::update::Updates::new());
+    let updates = Rc::new(crate::controller::update::Updates::with_grace(notice_grace));
     #[cfg(feature = "controller")]
     let system = system.chain(
         crate::controller::update::serves,

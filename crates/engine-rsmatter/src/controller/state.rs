@@ -710,6 +710,8 @@ impl Controller {
             for subscription in active.subscriptions.values() {
                 subscription.end.raise();
             }
+            // Its devices have nothing more to say to this node.
+            self.updates.stop_waiting();
             active.shared.finish(reason);
             log::info!("controller stopped");
         }
@@ -1153,7 +1155,9 @@ impl Controller {
             self.end_subscription(id, None);
         }
         self.note_present(node);
+        self.updates.forget(node);
         if let Some(index) = self.fabric.get() {
+            update::sweep(matter, index, &self.updates);
             matter.with_state(|state| {
                 state.sessions.expire_where(|session| {
                     session.get_local_fabric_idx() == index.get()
@@ -1640,7 +1644,9 @@ where
     let link = ctx.link;
     let controller = link.controller;
     let fabric = controller.keep_fabric(link.matter, link.crypto, kv);
-    select(select(supervise(ctx), controller.watch()), fabric).await;
+    let access = update::watch(link);
+    let jobs = select(supervise(ctx), controller.watch());
+    select(select(jobs, access), fabric).await;
 }
 
 /// Carries out the stops the product asks for; never completes. A stop gives the

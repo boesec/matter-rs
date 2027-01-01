@@ -65,8 +65,12 @@ struct World {
 
 impl World {
     fn new(behaviour: UpdateBehaviour) -> Self {
-        let fixture = Fixture::new();
-        let node = fixture.node(Arc::new(MemoryStorage::new()));
+        Self::on(Fixture::new(), Arc::new(MemoryStorage::new()), behaviour)
+    }
+
+    /// As [`World::new`], on the node of `fixture` with `storage`.
+    fn on(fixture: Fixture, storage: Arc<MemoryStorage>, behaviour: UpdateBehaviour) -> Self {
+        let node = fixture.node(storage);
         let controller = block_on_within(
             ControllerFixture::engine(&fixture).start_controller(
                 ControllerFixture::identity(&fixture),
@@ -308,6 +312,117 @@ fn the_access_of_an_update_that_went_through_is_gone() {
     let (end, _) = world.update(request(version, Arc::new(file), UpdateTiming::default()));
     assert_eq!(end, UpdateEnd::Updated { version });
     assert_eq!(world.light.fetched(), size, "the device fetched the file");
+    assert_eq!(world.light.question(), Answer::Refused);
+    world.end();
+}
+
+/// Updates a light that does not say yet that it is updated: the controller saw the new
+/// version by itself. Returns the version.
+fn updated_without_a_word(world: &World) -> u32 {
+    world.light.hold_notice();
+    let (image, version) = world.next_image();
+    let (end, _) = world.update(request(
+        version,
+        Arc::new(image.build()),
+        UpdateTiming::default(),
+    ));
+    assert_eq!(end, UpdateEnd::Updated { version });
+    version
+}
+
+/// A device that watches its new version before it says that it is updated says so when the
+/// controller has ended the update already. It is heard, its access is gone with that, and
+/// until then it is offered nothing.
+#[test]
+fn a_device_may_say_later_that_it_is_updated() {
+    let world = World::new(UpdateBehaviour::Takes);
+    updated_without_a_word(&world);
+    assert_eq!(world.light.question(), Answer::NotAvailable);
+    assert!(
+        world.light.say_updated(),
+        "the node refused the late notice"
+    );
+    assert_eq!(world.light.question(), Answer::Refused);
+    world.end();
+}
+
+/// A device that never says so loses its access when its time is over.
+#[test]
+fn the_access_of_a_device_that_says_nothing_ends() {
+    let world = World::on(
+        Fixture::waiting_for_notices(Duration::from_secs(2)),
+        Arc::new(MemoryStorage::new()),
+        UpdateBehaviour::Takes,
+    );
+    updated_without_a_word(&world);
+    let end = Instant::now() + TIMEOUT;
+    while world.light.question() != Answer::Refused {
+        assert!(Instant::now() < end, "the device still has its access");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!world.light.say_updated(), "the node took the notice");
+    world.end();
+}
+
+/// A device that was updated and is forgotten has no access any more, whatever it still has
+/// to say.
+#[test]
+fn a_forgotten_device_has_no_access() {
+    let world = World::new(UpdateBehaviour::Takes);
+    let version = updated_without_a_word(&world);
+    assert_eq!(world.light.question(), Answer::NotAvailable);
+    block_on_within(world.controller.forget(NODE), TIMEOUT).expect("the node is forgotten");
+    // Our session with it ended too. The device starts again, so that it does not wait for
+    // an answer over that one: what it gets is the answer of the access control.
+    world.light.light().stop_cleanly();
+    world.light.light().start_with_version(version);
+    assert_eq!(world.light.question(), Answer::Refused);
+    world.end();
+}
+
+/// The access of a device that may still say that it is updated does not outlive the
+/// controller: not its stop, and not a node that ends without one after something stored the
+/// fabric with the entry in it.
+#[cfg(feature = "groups")]
+#[test]
+fn the_access_of_an_updated_device_ends_with_the_controller() {
+    use matter_rs_engine::contract::controller::NodeUnderController as _;
+    use matter_rs_engine::{GroupId, GroupKey, Secret};
+
+    let start = |fixture: &Fixture| {
+        block_on_within(
+            ControllerFixture::engine(fixture).start_controller(
+                ControllerFixture::identity(fixture),
+                ControllerFixture::trust(fixture),
+            ),
+            TIMEOUT,
+        )
+        .expect("the controller starts")
+    };
+    let storage = Arc::new(MemoryStorage::new());
+    let mut world = World::on(Fixture::new(), Arc::clone(&storage), UpdateBehaviour::Takes);
+    updated_without_a_word(&world);
+    // What stores the fabric while the device has its entry.
+    let key = GroupKey {
+        key_set: 1,
+        epoch_key: Secret::new([7; 16]),
+        epoch_start: 1,
+    };
+    block_on_within(
+        world.controller.set_group_key(GroupId::new(1), key),
+        TIMEOUT,
+    )
+    .expect("the key is stored");
+
+    block_on_within(world.controller.stop(), TIMEOUT).expect("the controller stops");
+    world.controller = start(&world._fixture);
+    assert_eq!(world.light.question(), Answer::Refused);
+
+    // The node comes back from its storage, where the fabric has the entry.
+    world.node.stop();
+    world.node = world._fixture.node(storage);
+    world.controller = start(&world._fixture);
+    assert!(!world.light.say_updated(), "the node took the notice");
     assert_eq!(world.light.question(), Answer::Refused);
     world.end();
 }

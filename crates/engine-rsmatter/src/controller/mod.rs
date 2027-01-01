@@ -233,18 +233,19 @@ pub(crate) const SETUP_SLOTS: usize = 4;
 /// - one for each slot of the interactions ([`EXCHANGE_SLOTS`]);
 /// - one for each slot of the commissionings and discoveries ([`SETUP_SLOTS`]);
 /// - one for the task of the firmware update in progress, of which there is one at most
-///   ([`update`]): it waits for its device for minutes, and holds no slot meanwhile.
+///   ([`update`]): it waits for its device for minutes, and holds no slot meanwhile,
+/// - one for the device of the last update while it may still say that it is updated.
 ///
 /// The other tasks of the controller have wakers of their own, but none of them sleeps on a
 /// timer outside a slot: a task that waits for its turn waits for the slot, and an
 /// established subscription has no task. A node without a controller needs the first entry
 /// only.
 ///
-/// That is 22 entries of the 128 a build with the feature `controller` has
+/// That is 23 entries of the 128 a build with the feature `controller` has
 /// ([`TIMER_QUEUE`]), and it does not grow with the number of devices, subscriptions or
 /// requests. The queue is one for the process: the rest is room for further nodes in the
 /// same process, as in this crate's tests.
-pub(crate) const MAX_TIMERS: usize = 1 + EXCHANGE_SLOTS + SETUP_SLOTS + 1;
+pub(crate) const MAX_TIMERS: usize = 1 + EXCHANGE_SLOTS + SETUP_SLOTS + 2;
 
 /// The size of embassy's timer queue in a build with the feature `controller`: the Cargo
 /// feature `generic-queue-128` of `embassy-time-queue-utils`, which this crate's feature
