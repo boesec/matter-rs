@@ -91,6 +91,9 @@ pub struct Helper<'a> {
     pub version: &'a str,
     /// Whether this is a build for tests.
     pub test_build: bool,
+    /// Whether the unit that starts the helper for an offer is switched on; the status
+    /// file says so to the service.
+    pub enabled: bool,
     /// The keys an image must be signed with.
     pub trust: Trust<'a>,
     /// How long it waits.
@@ -142,6 +145,7 @@ pub fn run<S: System>(system: &mut S, helper: &Helper<'_>) -> Outcome {
         status: Status {
             helper: helper.version.to_owned(),
             test_build: helper.test_build,
+            enabled: helper.enabled,
             keys: helper
                 .trust
                 .keys()

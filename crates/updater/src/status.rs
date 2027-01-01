@@ -6,7 +6,7 @@
 //! secret.
 //!
 //! ```json
-//! {"format":1,"helper":"1.2.3","test_build":false,"ready":true,"not_ready":null,
+//! {"format":1,"helper":"1.2.3","test_build":false,"enabled":true,"ready":true,"not_ready":null,
 //!  "keys":["0011223344556677"],"installed":"1.2.3","phase":"installing","target":"1.2.4",
 //!  "nonce":"000102030405060708090a0b0c0d0e0f",
 //!  "last":{"result":"rolled back","reason":"did not start","detail":null,
@@ -15,6 +15,9 @@
 //! ```
 //!
 //! `phase` is `null` while no update is in progress; `last` is how the last attempt ended.
+//! `enabled` says whether the unit that starts the helper for an offer is switched on, as
+//! far as the helper knew when it wrote the file: `enable` and `disable` write it, and so
+//! does every run. The service offers updates only while it is.
 
 use std::fmt::Write as _;
 
@@ -47,6 +50,8 @@ pub struct Status {
     pub helper: String,
     /// Whether the helper is a build for tests, which trusts a key that is no release key.
     pub test_build: bool,
+    /// Whether the unit that starts the helper for an offer is switched on.
+    pub enabled: bool,
     /// Why no update can be installed here; `None` when one can.
     pub not_ready: Option<String>,
     /// The ids of the keys the helper trusts.
@@ -75,8 +80,9 @@ impl Status {
         string(&mut out, &self.helper);
         let _ = write!(
             out,
-            ",\"test_build\":{},\"ready\":{},\"not_ready\":",
+            ",\"test_build\":{},\"enabled\":{},\"ready\":{},\"not_ready\":",
             self.test_build,
+            self.enabled,
             self.not_ready.is_none()
         );
         optional(&mut out, self.not_ready.as_deref());
@@ -164,6 +170,7 @@ mod tests {
         let status = Status {
             helper: "1.2.3".to_owned(),
             test_build: false,
+            enabled: true,
             not_ready: None,
             keys: vec!["0011223344556677".to_owned()],
             installed: Some("1.2.3".to_owned()),
@@ -187,6 +194,7 @@ mod tests {
         assert_eq!(value["ready"], true);
         assert_eq!(value["not_ready"], serde_json::Value::Null);
         assert_eq!(value["test_build"], false);
+        assert_eq!(value["enabled"], true);
         assert_eq!(value["keys"][0], "0011223344556677");
         assert_eq!(value["installed"], "1.2.3");
         assert_eq!(value["phase"], "rolling-back");
@@ -210,6 +218,7 @@ mod tests {
         };
         let value: serde_json::Value = serde_json::from_str(&status.to_json()).expect("valid JSON");
         assert_eq!(value["ready"], false);
+        assert_eq!(value["enabled"], false);
         assert_eq!(value["not_ready"], "no systemd");
         for name in ["installed", "phase", "target", "nonce", "last"] {
             assert!(value[name].is_null(), "{name}");

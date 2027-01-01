@@ -323,6 +323,7 @@ impl Fake {
         let helper = Helper {
             version: "9.9.9",
             test_build: false,
+            enabled: true,
             trust: Trust::new(&keys, &[]),
             timing: Timing::default(),
         };
@@ -871,6 +872,7 @@ fn a_helper_without_a_key_trusts_nothing() {
     let helper = Helper {
         version: "9.9.9",
         test_build: false,
+        enabled: true,
         trust: Trust::release(),
         timing: Timing::default(),
     };

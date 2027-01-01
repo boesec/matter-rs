@@ -44,6 +44,8 @@ pub fn main(build: &Build<'_>) -> ExitCode {
     let helper = Helper {
         version: env!("CARGO_PKG_VERSION"),
         test_build: build.test,
+        // Asked only by the commands that write the status file.
+        enabled: matches!(command.as_str(), "run" | "forget-failed") && path_unit_enabled(),
         trust: Trust::new(build.keys, REVOKED_KEYS),
         timing: build.timing,
     };
@@ -57,7 +59,7 @@ pub fn main(build: &Build<'_>) -> ExitCode {
         "status" => status(),
         "run" => as_root(|| update(&helper)),
         "enable" => as_root(|| enable(&helper)),
-        "disable" => as_root(disable),
+        "disable" => as_root(|| disable(&helper)),
         "forget-failed" => as_root(|| forget_failed(&helper)),
         _ => usage(),
     }
@@ -150,6 +152,7 @@ fn idle_status(system: &mut RealSystem, helper: &Helper<'_>) -> Status {
     Status {
         helper: helper.version.to_owned(),
         test_build: helper.test_build,
+        enabled: helper.enabled,
         keys: helper
             .trust
             .keys()
@@ -172,25 +175,43 @@ fn systemctl(arguments: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+/// Whether the unit that starts the helper for an offer is switched on.
+fn path_unit_enabled() -> bool {
+    systemctl(&["is-enabled", "--quiet", PATH_UNIT])
+}
+
 fn enable(helper: &Helper<'_>) -> ExitCode {
     let mut system = RealSystem::new(Layout::system());
-    let status = idle_status(&mut system, helper);
-    system.write_status(&status.to_json());
+    let mut status = idle_status(&mut system, helper);
     if let Some(why) = &status.not_ready {
+        status.enabled = path_unit_enabled();
+        system.write_status(&status.to_json());
         eprintln!("matter-rs-update: this installation takes no updates: {why}");
         return ExitCode::FAILURE;
     }
-    if !systemctl(&["enable", "--now", PATH_UNIT]) {
+    let enabled = systemctl(&["enable", "--now", PATH_UNIT]);
+    // What the unit is now, whatever the command said: the service goes by this.
+    status.enabled = path_unit_enabled();
+    system.write_status(&status.to_json());
+    if !enabled {
         eprintln!("matter-rs-update: {PATH_UNIT} cannot be enabled");
         return ExitCode::FAILURE;
     }
-    println!("updates are switched on; the service offers them when its configuration says so");
+    println!(
+        "updates are switched on; the service offers them from its next start on, when its \
+         configuration says so"
+    );
     ExitCode::SUCCESS
 }
 
-fn disable() -> ExitCode {
-    if systemctl(&["disable", "--now", PATH_UNIT]) {
-        println!("updates are switched off");
+fn disable(helper: &Helper<'_>) -> ExitCode {
+    let disabled = systemctl(&["disable", "--now", PATH_UNIT]);
+    let mut system = RealSystem::new(Layout::system());
+    let mut status = idle_status(&mut system, helper);
+    status.enabled = path_unit_enabled();
+    system.write_status(&status.to_json());
+    if disabled {
+        println!("updates are switched off; the service stops offering them at its next start");
         ExitCode::SUCCESS
     } else {
         eprintln!("matter-rs-update: {PATH_UNIT} cannot be disabled");
