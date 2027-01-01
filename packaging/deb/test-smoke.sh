@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# A short test of a .deb in a Debian container of the package's platform, for a package that
-# runs under emulation (QEMU user mode through binfmt_misc): it installs, the binary and the
+# A short test of a .deb in a Debian container of the package's platform, for a package other
+# than the amd64 one: it installs, the binary and the
 # update helper name the same version, the features are those of a release, the generated
 # configuration validates, and the service starts as a bridge and as a controller that answers
 # on its control socket. What the package may do on a system is tested once, with the amd64
 # package (test-install.sh).
+#
+# The machine has to run the platform's programs itself, as an arm64 machine with 32-bit support
+# does for linux/arm/v7. Under QEMU user mode the service does not start: it lacks socket
+# options of multicast.
 #
 # Usage: packaging/deb/test-smoke.sh DEB PLATFORM IMAGE
 #   PLATFORM  of the container, for example linux/arm/v7
@@ -56,8 +60,7 @@ start_service() { # CONFIG
     setpriv --reuid=matter-rs --regid=matter-rs --clear-groups \
         env XDG_STATE_HOME=/var/lib matter-rs run --config "$1" >/tmp/run.log 2>&1 &
     running=$!
-    # Generous: everything runs emulated.
-    for _ in $(seq 1200); do
+    for _ in $(seq 600); do
         if grep -q "node is running" /tmp/run.log; then return 0; fi
         kill -0 "$running" 2>/dev/null || break
         sleep 0.1

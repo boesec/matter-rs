@@ -308,36 +308,25 @@ fn a_release_has_a_package_a_tarball_and_an_image_for_three_architectures() {
     assert!(job(&workflow, "otbr-build").contains("deb_arch: [amd64, arm64]\n"));
 }
 
-/// The armhf package is installed and its service started, under emulation, in an image that
-/// is pinned.
+/// The armhf package is installed and its service started in a 32-bit ARM container, on a
+/// machine that runs its programs itself, in an image that is pinned; and what the release is
+/// made of waits for that.
 #[test]
-fn the_armhf_package_is_started_under_emulation() {
+fn the_armhf_package_is_installed_and_started() {
     let workflow = read(&workspace_root().join(".github/workflows/release.yml"));
-    let build = job(&workflow, "build");
-    let steps: Vec<&str> = build.split("\n      - ").collect();
-    let step = |what: &str| {
-        steps
-            .iter()
-            .find(|step| step.contains(what))
-            .unwrap_or_else(|| panic!("no step with {what}"))
-    };
-    for what in ["qemu-user-binfmt", "packaging/deb/test-smoke.sh"] {
-        assert!(
-            step(what).contains("if: matrix.deb_arch == 'armhf'\n"),
-            "{what}"
-        );
+    let test = job(&workflow, "armhf-test");
+    for expected in [
+        "needs: build\n",
+        "runs-on: ubuntu-24.04-arm\n",
+        "name: packages-armv7-unknown-linux-musleabihf\n",
+        "packaging/deb/test-smoke.sh \"$deb\" linux/arm/v7 \"$ARMHF_IMAGE\"",
+        "ARMHF_IMAGE: docker.io/library/debian:trixie@sha256:",
+    ] {
+        assert!(test.contains(expected), "no `{expected}` in the job");
     }
-    let smoke = step("packaging/deb/test-smoke.sh");
-    assert!(
-        smoke.contains("\"$deb\" linux/arm/v7 \"$ARMHF_IMAGE\""),
-        "{smoke}"
-    );
-    assert!(
-        smoke.contains("ARMHF_IMAGE: docker.io/library/debian:trixie@sha256:"),
-        "{smoke}"
-    );
+    assert!(job(&workflow, "checksums").contains("armhf-test"));
 
-    let test = read(&workspace_root().join("packaging/deb/test-smoke.sh"));
+    let script = read(&workspace_root().join("packaging/deb/test-smoke.sh"));
     for expected in [
         "apt-get install -y -qq --no-install-recommends /pkg/matter-rs.deb",
         "matter-rs --version",
@@ -347,7 +336,7 @@ fn the_armhf_package_is_started_under_emulation() {
         "matter-rs run --config",
         "matter-rs nodes --config \"$controller\" status",
     ] {
-        assert!(test.contains(expected), "no `{expected}` in the test");
+        assert!(script.contains(expected), "no `{expected}` in the test");
     }
 }
 
@@ -630,7 +619,7 @@ fn the_signing_key_is_used_in_one_step_of_a_pushed_tag() {
 
     // The images are part of what the checksums and the release are made of.
     let checksums = job(&workflow, "checksums");
-    assert!(checksums.contains("needs: [build, otbr-test, images]"));
+    assert!(checksums.contains("needs: [build, armhf-test, otbr-test, images]"));
 }
 
 /// The script that builds the images: the key comes from its environment and from nowhere

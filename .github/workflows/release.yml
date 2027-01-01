@@ -1,6 +1,6 @@
 # Release packages: builds the service binary, with the controller, Bluetooth, lent Bluetooth
 # radios, the support for a Thread radio of the machine and the updates of the service itself, and the update helper, for three static musl targets (amd64, arm64, armhf) with cargo-zigbuild, packs a tarball and a .deb per target,
-# tests the amd64 .deb in a Debian container and the armhf one under emulation, and writes SHA256SUMS over everything. No shipped
+# tests the amd64 .deb in a Debian container and the armhf one in a 32-bit ARM one on an arm64 runner, and writes SHA256SUMS over everything. No shipped
 # binary may be larger than 30,000,000 bytes, and the update helper not larger than 2,000,000
 # (packaging/deb/check-size.sh). The job `images` wraps each .deb into a signed update image
 # (doc/self-update.md): on a tag with the signing key of the releases, and the release fails
@@ -210,7 +210,7 @@ jobs:
           dpkg --compare-versions "$built" lt "${VERSION%%-*}"
           rm -rf "$out"
 
-      # The amd64 package runs on the runner and the armhf one under emulation below; the arm64
+      # The amd64 package runs on this runner and the armhf one in the job armhf-test; the arm64
       # one is checked statically above.
       - name: Install test in a Debian container
         if: matrix.deb_arch == 'amd64'
@@ -219,33 +219,38 @@ jobs:
             packaging/deb/test-install.sh "$deb" debian:stable
           done
 
-      # QEMU user mode, from Ubuntu's own packages: the kernel then runs the 32-bit ARM
-      # programs of a linux/arm/v7 container through it. The flag F in the registration is
-      # what makes it work inside a container, which does not see the host's files.
-      - name: Emulate 32-bit ARM
-        if: matrix.deb_arch == 'armhf'
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-binfmt
-          sudo systemctl restart systemd-binfmt
-          cat /proc/sys/fs/binfmt_misc/qemu-arm
-          grep -qE '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-arm
-
-      - name: Install and start under emulation in a linux/arm/v7 container
-        if: matrix.deb_arch == 'armhf'
-        run: |
-          for deb in dist/*.deb; do
-            packaging/deb/test-smoke.sh "$deb" linux/arm/v7 "$ARMHF_IMAGE"
-          done
-        env:
-          # Debian trixie, the list of its images for all platforms.
-          ARMHF_IMAGE: docker.io/library/debian:trixie@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9
-
       - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+
+  # The armhf package is installed and its service started on an arm64 machine, whose processor
+  # and kernel run 32-bit ARM programs themselves. Not under QEMU user mode: that does not
+  # implement socket options of multicast (IP_MULTICAST_ALL, IPV6_MULTICAST_IF) the service
+  # sets, so it cannot start there.
+  armhf-test:
+    name: armhf package, test
+    needs: build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages-armv7-unknown-linux-musleabihf
+          path: dist
+
+      - name: Install and start in a linux/arm/v7 container
+        env:
+          # Debian trixie, the list of its images for all platforms.
+          ARMHF_IMAGE: docker.io/library/debian:trixie@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9
+        run: |
+          lscpu | grep -i 'op-mode'
+          for deb in dist/*.deb; do
+            packaging/deb/test-smoke.sh "$deb" linux/arm/v7 "$ARMHF_IMAGE"
+          done
 
   otbr-build:
     name: matter-rs-otbr ${{ matrix.deb_arch }}, build ${{ matrix.run }}
@@ -401,7 +406,7 @@ jobs:
 
   checksums:
     name: checksums
-    needs: [build, otbr-test, images]
+    needs: [build, armhf-test, otbr-test, images]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
