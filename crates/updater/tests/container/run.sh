@@ -555,9 +555,27 @@ current=1.8.0
 say "== a change of the key"
 # The keys the installed helper trusts, as it says itself. The status file is written by the
 # helper that did the update, which is the one of the version before.
-key_ids() { in_c /usr/lib/matter-rs/matter-rs-update --self-test | grep -v '^TEST BUILD$' | paste -sd, -; }
-old_key="$(key_ids)"
-case "$old_key" in *,*) fail "the helper of A trusts more than one key: $old_key" ;; esac
+key_ids() { in_c /usr/lib/matter-rs/matter-rs-update --self-test | grep -v '^TEST BUILD$' | sort; }
+# id_of KEY: the id of a key of this run.
+id_of() { sed -n 's/^#.* key id \([0-9a-f]\{16\}\)\.$/\1/p' "$keys/$1"/*.public; }
+# What a helper for tests trusts besides the keys of this run: the release keys of the source,
+# in every one of them.
+release_ids="$(key_ids | grep -vxF "$(id_of trusted)" || true)"
+# trusts WHOSE KEY...: the installed helper trusts the release keys, these keys of the run
+# and no other.
+trusts() {
+    local whose="$1" expected
+    shift
+    expected="$({ printf '%s\n' "$release_ids"; for key in "$@"; do id_of "$key"; done; } | sed '/^$/d' | sort)"
+    [ "$(key_ids)" = "$expected" ] || fail "the helper of $whose trusts $(key_ids), not $expected"
+}
+for key in trusted other next; do
+    [ -n "$(id_of "$key")" ] || fail "the key '$key' of this run has no id"
+done
+if printf '%s\n' "$release_ids" | grep -qxF -e "$(id_of other)" -e "$(id_of next)"; then
+    fail "the helper of A trusts a key of this run it was not built with"
+fi
+trusts A trusted
 
 # C straight after A: signed with a key that A has never heard of.
 package 1.9.2 good helper-next
@@ -568,28 +586,19 @@ update 1.9.2.ota refused "unknown key" "$current"
 package 1.9.0 exits helper-both
 image 1.9.0 trusted amd64 1.0.0 next
 update 1.9.0.ota "rolled back" "did not start" "$current"
-[ "$(key_ids)" = "$old_key" ] || fail "after the way back the helper trusts $(key_ids), not $old_key"
+trusts "A, after the way back," trusted
 
 # B, signed with both keys: A takes it for the old one.
 package 1.9.1 good helper-both
 image 1.9.1 trusted amd64 1.0.0 next
 update 1.9.1.ota installed "" 1.9.1
 current=1.9.1
-both_keys="$(key_ids)"
-case "$both_keys" in
-"$old_key",* | *,"$old_key") ;;
-*) fail "the helper of B trusts $both_keys, not the key of A and a second one" ;;
-esac
+trusts B trusted next
 
 # C, signed with the new key only: B takes it.
 update 1.9.2.ota installed "" 1.9.2
 current=1.9.2
-new_key="$(key_ids)"
-case "$both_keys" in
-"$new_key",* | *,"$new_key") ;;
-*) fail "the helper of C trusts $new_key, which is none of $both_keys" ;;
-esac
-[ "$new_key" != "$old_key" ] || fail "the helper of C still trusts the old key"
+trusts C next
 
 # From C on the old key signs nothing that is installed, and the new one does.
 package 1.9.3 good helper-next
