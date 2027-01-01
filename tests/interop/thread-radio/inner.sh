@@ -120,7 +120,11 @@ nsenter --net=/run/netns/lan ip link set lan0 up
 nsenter --net=/run/netns/lan sysctl -qw net.ipv6.conf.lan0.accept_ra_rt_info_max_plen=64
 
 step "install matter-rs: controller mode, a radio configured, the agent not installed"
-/src/packaging/deb/build-deb.sh /in/matter-rs "$(dpkg --print-architecture)" 0.0.0 /tmp/deb >/dev/null
+# The package also carries the update helper. This scenario is given none and takes no
+# updates: a stand-in that does nothing is in its place.
+printf '#!/bin/sh\nexit 1\n' >/tmp/no-update-helper
+/src/packaging/deb/build-deb.sh /in/matter-rs "$(dpkg --print-architecture)" 0.0.0 /tmp/deb \
+    /tmp/no-update-helper >/dev/null
 apt-get install -y -qq /tmp/deb/matter-rs_*.deb >/dev/null
 matter-rs features | grep -qx thread-radio || fail "this matter-rs has no Thread radio"
 sed -i '1i mode = "controller"' "$config"

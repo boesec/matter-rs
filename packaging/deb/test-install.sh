@@ -700,7 +700,9 @@ stat -c 'as nobody: %a %U %G %n' "$elsewhere/new" "$elsewhere/new/devices.toml"
 grep "cannot set the group" /tmp/import.log || { cat /tmp/import.log >&2; fail "no note about the group"; }
 [ "$(grep -c "cannot set the group" /tmp/import.log)" = 1 ] || fail "more than one note"
 rm -rf "$imported" /etc/matter-rs/import.toml "$elsewhere"
-pkill -x mosquitto
+# As its own user: the broker gave up root, and not every container engine lets root end
+# the process of another user.
+runuser -u mosquitto -- pkill -x mosquitto
 
 step "upgrade (second install of the same package) keeps the configuration"
 before="$(sha256sum "$cfg")"
