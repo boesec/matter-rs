@@ -8,10 +8,15 @@ the fuzz crates are run, locally and in CI, is described in
 |---|---|
 | `control_lines` | Arbitrary bytes as a line of the control socket: as a request to the service and as an answer to the command line. |
 | `bluez_conf` | Arbitrary bytes as `main.conf`, the configuration file of BlueZ that `matter-rs bluetooth` changes. |
+| `self_update_files` | Arbitrary bytes as what the service reads for an update of itself: the status file of the update helper, the record of an update that was handed over, and a downloaded image. |
 
 The binary is no library, so each target includes the file with its parser as it is,
-`src/control/protocol.rs` and `src/bluetooth_setup/conf.rs`; these files depend on nothing else of
-the service.
+`src/control/protocol.rs`, `src/bluetooth_setup/conf.rs` and three files of `src/self_update/`;
+these files depend on nothing else of the service.
+
+`self_update_files` may not panic. A record that is read is written and read again as the same
+one and never shows its token, a status never shows its nonce, every text of it is cut, and no
+input passes the check of an image, which needs a signature of a key that is trusted.
 
 `control_lines` may not panic: a line that cannot be used is an error. A line that is read is written and
 read again, which has to give the same request, and the `Debug` output of a request must not

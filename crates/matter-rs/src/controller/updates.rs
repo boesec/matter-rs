@@ -200,6 +200,9 @@ pub(crate) struct Settings {
     /// How soon a question to the ledger that failed, in whole or in part, is repeated (or
     /// after `refresh`, if that is shorter).
     pub(crate) retry: Duration,
+    /// The turn shared with the update of the service itself: no update of a device begins
+    /// while the service is being replaced.
+    pub(crate) turn: crate::update_turn::Turn,
 }
 
 impl Settings {
@@ -220,6 +223,7 @@ impl Settings {
             cache_dir: state_dir.join(CACHE_DIR),
             tick: TICK,
             retry: RETRY_AFTER,
+            turn: crate::update_turn::Turn::default(),
         }
     }
 
@@ -239,6 +243,7 @@ impl Settings {
             )),
             tick: TICK,
             retry: RETRY_AFTER,
+            turn: crate::update_turn::Turn::default(),
         }
     }
 }
@@ -1547,6 +1552,14 @@ impl Updates {
                     .with("node", json!(node))
                     .with("availability", json!(availability.name())));
             };
+            // Not while the service is being replaced: its restart would cut the transfer.
+            if !self.settings.turn.device_begins() {
+                return Err(Failure::new(
+                    ErrorCode::UpdateInProgress,
+                    "the service is installing an update of itself and will restart; no \
+                     update of a device begins until that has ended",
+                ));
+            }
             let cancel = Arc::new(Cancel::default());
             state.current = Some(Current {
                 node,
@@ -1564,6 +1577,7 @@ impl Updates {
             // between knows after its restart.
             if let Err(error) = self.store(&state) {
                 state.current = None;
+                self.settings.turn.device_ended();
                 return Err(Failure::new(
                     ErrorCode::Storage,
                     format!(
@@ -1701,6 +1715,8 @@ impl Updates {
             Err(error) => warn!(%error, "the copy of the update file cannot be removed"),
         }
         let mut state = self.state();
+        // However it ended: the service may be replaced again.
+        self.settings.turn.device_ended();
         let Some(current) = state.current.take() else {
             return;
         };

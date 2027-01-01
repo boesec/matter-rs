@@ -644,11 +644,23 @@ async fn serve_bridge(
     // in.
     #[cfg(feature = "ble-proxy")]
     let lent = crate::lent_radio::LentRadios::configured(&config);
-    let engine = Arc::new(engine(
+    let engine = engine(
         &config,
         #[cfg(feature = "ble-proxy")]
         lent.as_ref(),
-    ));
+    );
+    // Updates of the service itself: the node is an OTA requestor only when the
+    // configuration asks for it and the update helper is switched on. Otherwise the node
+    // is what it always was.
+    #[cfg(feature = "self-update")]
+    let self_update_plan = crate::self_update::Plan::at_start(&config.self_update);
+    #[cfg(feature = "self-update")]
+    let engine = if self_update_plan.takes_updates() {
+        engine.taking_updates()
+    } else {
+        engine
+    };
+    let engine = Arc::new(engine);
     let endpoints = config.node.endpoints;
     info!(
         needed = endpoints.needed,
@@ -678,6 +690,10 @@ async fn serve_bridge(
     // The handle is released at once, so that the bridge owns the engine alone again and its
     // drop joins the engine thread where the shutdown expects it.
     let port = engine.local_port();
+    // The running node as one that takes updates: not a handle to the engine, so the
+    // bridge still owns it alone.
+    #[cfg(feature = "self-update")]
+    let own_updates = engine.own_updates();
     // In controller mode the engine is needed once more, to start the controller on the
     // node; that handle is released before the bridge is dropped, too.
     #[cfg(feature = "role-controller")]
@@ -749,6 +765,9 @@ async fn serve_bridge(
         }
         hub
     });
+    // The update of a device and the update of the service itself take turns.
+    #[cfg(any(feature = "self-update", feature = "role-controller"))]
+    let update_turn = crate::update_turn::Turn::default();
     if let Err(error) = start_adapters(&adapters.supervisor, &config) {
         let _ = adapters.supervisor.bridge().stop().await;
         #[cfg(feature = "role-controller")]
@@ -778,12 +797,27 @@ async fn serve_bridge(
                     outward,
                     #[cfg(feature = "ble-proxy")]
                     lent.clone(),
+                    update_turn.clone(),
                 )
                 .await,
             )
         }
         None => None,
     };
+    // The node runs and its state is loaded: a helper that watches this version is told so,
+    // and the updates of the service begin where the node takes them.
+    #[cfg(feature = "self-update")]
+    let self_updates = Arc::new(self_update_plan.begin(
+        &config.self_update,
+        &state_dir,
+        own_updates.map(|own| {
+            Arc::new(OwnNode {
+                own,
+                supervisor: adapters.supervisor.clone(),
+            }) as Arc<dyn crate::self_update::Node>
+        }),
+        update_turn,
+    ));
     #[cfg(all(feature = "role-controller", unix))]
     let control_socket = controller.as_ref().and_then(|controller| {
         match crate::control::socket::Socket::bind(&state_dir, controller.service()) {
@@ -839,6 +873,8 @@ async fn serve_bridge(
             controller.as_ref().map(crate::controller::Started::service),
             #[cfg(feature = "ble-proxy")]
             lent.clone(),
+            #[cfg(feature = "self-update")]
+            Arc::clone(&self_updates),
         )
     });
 
@@ -900,6 +936,9 @@ async fn serve_bridge(
                     &state_dir,
                 )
                 .await;
+                // The same signal announces a request of `matter-rs self-update`.
+                #[cfg(all(feature = "self-update", unix))]
+                crate::self_update::request::on_signal(&self_updates, &state_dir).await;
             }
             Some(request) = window_requests.recv() => {
                 request.serve(adapters.supervisor.bridge(), &window_end).await;
@@ -919,6 +958,8 @@ async fn serve_bridge(
                 if let Some(management) = management {
                     management.stop().await;
                 }
+                #[cfg(feature = "self-update")]
+                self_updates.stop().await;
                 #[cfg(feature = "role-controller")]
                 if let Some(controller) = controller {
                     controller.stop().await;
@@ -963,6 +1004,10 @@ async fn serve_bridge(
         if let Some(management) = management {
             management.stop().await;
         }
+        // The updates of the service itself end what they ask or fetch and let go of the
+        // node; an image that is with the update helper stays there.
+        #[cfg(feature = "self-update")]
+        self_updates.stop().await;
         // The controller stops while the node still runs: a commissioning in progress is
         // cancelled, removals in flight are ended and the registry is written before the
         // engine goes. Whoever asks it meanwhile is told that the service is stopping. The
@@ -996,6 +1041,48 @@ async fn serve_bridge(
                 SHUTDOWN_TIMEOUT.as_secs()
             ))
         })
+}
+
+/// The running node for the updates of the service itself: the side of the engine that takes
+/// updates, and the fabrics as the bridge reads them.
+#[cfg(feature = "self-update")]
+struct OwnNode {
+    own: matter_rs_engine_rsmatter::OwnUpdates,
+    supervisor: Supervisor,
+}
+
+#[cfg(feature = "self-update")]
+impl crate::self_update::Node for OwnNode {
+    fn side(&self) -> &dyn matter_rs_engine::SelfUpdate {
+        self.own.side()
+    }
+
+    fn next_signal(
+        &self,
+    ) -> matter_rs_engine::BoxFuture<'_, Result<matter_rs_engine::Event, matter_rs_engine::Error>>
+    {
+        self.own.next_signal()
+    }
+
+    fn fabrics(
+        &self,
+    ) -> matter_rs_engine::BoxFuture<
+        '_,
+        Result<Vec<matter_rs_engine::FabricInfo>, matter_rs_engine::Error>,
+    > {
+        Box::pin(async move {
+            self.supervisor
+                .bridge()
+                .fabrics()
+                .await
+                .map_err(|error| match error {
+                    matter_rs_bridge::Error::Engine(error) => error,
+                    // Reading the fabrics fails in no other way; a bridge that cannot
+                    // answer is as good as one that stopped.
+                    _ => matter_rs_engine::Error::NotRunning,
+                })
+        })
+    }
 }
 
 /// Drops the last reference to the supervisor, and with it the bridge, on a blocking thread.

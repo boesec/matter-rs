@@ -148,6 +148,21 @@ thread-radio = [
     "matter-rs-config/thread-radio",
     "matter-rs-mgmt-api?/thread-radio",
 ]
+# Updates of matter-rs itself over Matter (`[self_update]`, `matter-rs self-update`): the node
+# is an OTA requestor, so that an ecosystem or another controller it is paired with can offer
+# it a newer release; the service downloads an offered image, looks at it and hands it to the
+# update helper of the package (`matter-rs-update`), which checks its signature and installs
+# it. The service never changes its program itself. Off by default. It works in both modes
+# and needs both switches at run time: the section, and a helper that root switched on. A
+# build without it contains none of it, refuses `self_update.enabled = true` naming the
+# feature, and its node lists no OTA requestor.
+self-update = [
+    "role-bridge",
+    "matter-rs-engine/self-update",
+    "matter-rs-engine-rsmatter/self-update",
+    "matter-rs-config/self-update",
+    "matter-rs-mgmt-api?/self-update",
+]
 # Adapters: `adapter-<name>`. Each one pulls in its adapter crate and its config section.
 adapter-mqtt = ["dep:matter-rs-adapter-mqtt", "matter-rs-config/adapter-mqtt"]
 # The process adapter (`kind = "process"`): the service starts a program of the user's and
@@ -233,6 +248,9 @@ tracing-journald = { workspace = true, optional = true }
 matter-rs-engine = { workspace = true, features = ["std", "testing"] }
 toml = { workspace = true }
 serde_json = { workspace = true }
+# Update images signed with a throw-away key, for the tests of the service's updates of
+# itself. Signing is a feature of the tests only: the binary is built without it.
+matter-rs-update-image = { workspace = true, features = ["sign"] }
 # The paused clock: the controller's unit tests wait for timeouts without taking the time.
 tokio = { workspace = true, features = ["test-util"] }
 # The client logic of the web UI: the service test of the feature `ui` drives the running

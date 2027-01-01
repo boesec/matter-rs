@@ -1124,3 +1124,112 @@ fn the_bluetooth_command_explains_itself_with_the_feature() {
     let output = run(matter_rs().args(["bluetooth", "show", "--yes"]));
     assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
 }
+
+/// A starter configuration with a `[self_update]` section of these lines.
+fn self_update_config(directory: &Path, lines: &str) -> PathBuf {
+    let path = directory.join("config.toml");
+    let output = run(matter_rs().args(["init", "--force", "--output"]).arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let text = fs::read_to_string(&path).expect("read the starter configuration");
+    fs::write(&path, format!("{text}\n[self_update]\n{lines}\n")).expect("write the configuration");
+    path
+}
+
+/// A build that cannot take updates of itself refuses to be told to, with the name of the
+/// feature, and keeps the name of the command, which answers the same. A section that
+/// switches nothing on is read like everywhere.
+#[cfg(not(feature = "self-update"))]
+#[test]
+fn updates_of_the_service_and_their_command_need_the_feature() {
+    let directory = scratch("self-update-refused");
+    let path = self_update_config(&directory, "enabled = true");
+    for command in ["validate", "run"] {
+        let output = if command == "validate" {
+            run(matter_rs().arg("validate").arg(&path))
+        } else {
+            run(matter_rs().arg("--config").arg(&path).arg("run"))
+        };
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+        let stderr = text(&output.stderr);
+        assert!(
+            stderr.contains("`self_update.enabled = true`") && stderr.contains("`self-update`"),
+            "{command}: {}",
+            describe(&output)
+        );
+    }
+    let off = self_update_config(&directory, "enabled = false\nconfirm = \"local\"");
+    let output = run(matter_rs().arg("validate").arg(&off));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+
+    for arguments in [
+        &["self-update"][..],
+        &["self-update", "status"],
+        &["self-update", "--json", "install", "1.2.3"],
+    ] {
+        let output = run(matter_rs().current_dir(&directory).args(arguments));
+        assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+        assert!(
+            text(&output.stderr)
+                .contains("this build takes no updates of itself (feature `self-update`)"),
+            "{}",
+            describe(&output)
+        );
+        assert!(output.stdout.is_empty(), "{}", describe(&output));
+    }
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(!listed.contains("self-update"), "{listed}");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// With the feature the section is accepted and the command exists; what they do with a
+/// running service is in `self_update.rs`.
+#[cfg(feature = "self-update")]
+#[test]
+fn updates_of_the_service_are_accepted_with_the_feature() {
+    let directory = scratch("self-update-accepted");
+    let path = self_update_config(&directory, "enabled = true\nconfirm = \"local\"");
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+
+    // Starting over MQTT is a switch that is read and does nothing yet: said, not hidden.
+    let path = self_update_config(&directory, "enabled = true\nmqtt_start = true");
+    let output = run(matter_rs().arg("validate").arg(&path));
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("`self_update.mqtt_start` has no effect yet"),
+        "{}",
+        describe(&output)
+    );
+    // What is no such setting is refused.
+    for lines in [
+        "confirm = \"nobody\"",
+        "max_image_size = 0",
+        "install = true",
+    ] {
+        let path = self_update_config(&directory, lines);
+        let output = run(matter_rs().arg("validate").arg(&path));
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{lines}: {}",
+            describe(&output)
+        );
+    }
+
+    let listed = text(&run(matter_rs().arg("features")).stdout);
+    assert!(listed.lines().any(|line| line == "self-update"), "{listed}");
+    let help = run(matter_rs().args(["self-update", "--help"]));
+    assert_eq!(help.status.code(), Some(0), "{}", describe(&help));
+    let help = text(&help.stdout);
+    for part in [
+        "status",
+        "check",
+        "allow",
+        "install",
+        "cancel",
+        "Exit codes",
+    ] {
+        assert!(help.contains(part), "{part}: {help}");
+    }
+    let _ = fs::remove_dir_all(&directory);
+}

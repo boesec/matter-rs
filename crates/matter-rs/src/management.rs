@@ -147,6 +147,7 @@ pub(crate) fn start(
     fabrics: Arc<NodeFabrics>,
     #[cfg(feature = "role-controller")] controller: Option<crate::controller::ControllerService>,
     #[cfg(feature = "ble-proxy")] lent: Option<crate::lent_radio::LentRadios>,
+    #[cfg(feature = "self-update")] self_updates: Arc<crate::self_update::SelfUpdates>,
 ) -> Running {
     info!(
         address = %server.local_addr(),
@@ -174,6 +175,8 @@ pub(crate) fn start(
         controller,
         #[cfg(feature = "ble-proxy")]
         lent,
+        #[cfg(feature = "self-update")]
+        self_updates,
     });
     let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
@@ -217,6 +220,9 @@ struct ServiceSource {
     /// The radios other machines lend; `None` where the configuration accepts none.
     #[cfg(feature = "ble-proxy")]
     lent: Option<crate::lent_radio::LentRadios>,
+    /// The updates of the service itself.
+    #[cfg(feature = "self-update")]
+    self_updates: Arc<crate::self_update::SelfUpdates>,
 }
 
 /// A reload report as the management API carries it.
@@ -487,6 +493,26 @@ impl ManagementSource for ServiceSource {
     #[cfg(feature = "ble-proxy")]
     fn lent_radios(&self) -> Option<matter_rs_ble_proxy::Hub> {
         self.lent.as_ref().map(|lent| lent.hub().clone())
+    }
+
+    /// The operations are those of `matter-rs self-update`: the same requests, served by
+    /// the same part of the service.
+    #[cfg(feature = "self-update")]
+    fn self_update(
+        &self,
+        op: &'static str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value, matter_rs_mgmt_api::SelfUpdateFailure>> {
+        Box::pin(async move {
+            let result = match crate::self_update::request_from(op, &arguments) {
+                Ok(request) => self.self_updates.call(request).await,
+                Err(refusal) => Err(refusal),
+            };
+            result.map_err(|refusal| matter_rs_mgmt_api::SelfUpdateFailure {
+                code: String::from(refusal.kind.code()),
+                message: refusal.message,
+            })
+        })
     }
 
     fn reload(&self) -> BoxFuture<'_, Result<ReloadReport, Unavailable>> {

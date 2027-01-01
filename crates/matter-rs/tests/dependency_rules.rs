@@ -835,7 +835,8 @@ fn minimal_controller_has_no_mqtt_and_no_dbus() {
 /// up the Wi-Fi of the machine (it brings the radio of the machine with it) and the one
 /// that brings the Thread radio of the machine.
 const ALL_BUT_RADIOS: &str = "role-bridge,role-controller,groups,adapter-mqtt,adapter-process,\
-                                 mqtt-tls,z2m-import,journald,log-json,schema,mgmt-api,ui,thread";
+                                 mqtt-tls,z2m-import,journald,log-json,schema,mgmt-api,ui,thread,\
+                                 self-update";
 
 /// Bluetooth is optional and means absent when it is not chosen: no build without the feature
 /// `ble` or `thread-radio` resolves a D-Bus client, whatever else it has, and none without

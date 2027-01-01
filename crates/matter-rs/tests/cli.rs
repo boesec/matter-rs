@@ -507,6 +507,9 @@ fn features_matches_cfg() {
     if cfg!(feature = "thread-radio") {
         expected.push("thread-radio");
     }
+    if cfg!(feature = "self-update") {
+        expected.push("self-update");
+    }
     assert_eq!(listed, expected);
 }
 

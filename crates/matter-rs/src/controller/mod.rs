@@ -1884,6 +1884,7 @@ pub(crate) async fn start(
     state_dir: &std::path::Path,
     outward: Outward,
     #[cfg(feature = "ble-proxy")] lent: Option<crate::lent_radio::LentRadios>,
+    turn: crate::update_turn::Turn,
 ) -> Started {
     use matter_rs_engine::Engine as _;
 
@@ -1900,7 +1901,10 @@ pub(crate) async fn start(
         }),
         #[cfg(not(any(feature = "ble", feature = "ble-proxy")))]
         wifi: None,
-        updates: updates::Settings::configured(&section.updates, state_dir),
+        updates: updates::Settings {
+            turn,
+            ..updates::Settings::configured(&section.updates, state_dir)
+        },
         #[cfg(feature = "ble-proxy")]
         lent,
         #[cfg(feature = "thread")]

@@ -963,6 +963,48 @@ async fn there_is_one_update_at_a_time_and_it_can_be_cancelled() {
     host.stop().await;
 }
 
+/// One node can give its devices their updates and take one of its own: the two never
+/// overlap. No update of a device begins while the service is being replaced, and the
+/// service is not replaced while a device is being updated.
+#[tokio::test]
+async fn no_update_of_a_device_begins_while_the_service_itself_is_being_replaced() {
+    let dir = folder("own-turn");
+    std::fs::write(dir.join("light-2.ota"), image(2).build()).unwrap();
+    let turn = crate::update_turn::Turn::default();
+    let settings = with_updates("own-turn", |updates| {
+        updates.dir = Some(dir.clone());
+        updates.turn = turn.clone();
+    });
+    let world = World::new();
+    let host = world.start_with(settings.clone()).await;
+    let service = host.service();
+    let device = updatable(&world, 1);
+    let node = node_of(&service, &device).await;
+
+    // An image of the service was handed over to be installed.
+    assert!(turn.own_begins());
+    let refused = service.call(install(node, 2)).await.expect_err("refused");
+    assert_eq!(refused.code, ErrorCode::UpdateInProgress);
+    assert!(refused.message.contains("update of itself"), "{refused:?}");
+    assert_eq!(device.software_version(), Some(1));
+    assert!(
+        service.call(Request::Updates).await.unwrap()["in_progress"].is_null(),
+        "nothing was begun"
+    );
+    assert!(cache_is_empty(&settings));
+
+    // The service knows how its own update ended: the device gets its update, and the
+    // service is not replaced until that has ended.
+    turn.own_ended();
+    service.call(install(node, 2)).await.expect("it begins");
+    assert!(!turn.own_begins(), "a device is being updated");
+    let after = ended(&service, node).await;
+    assert_eq!(after["last"]["end"], "updated");
+    assert_eq!(device.software_version(), Some(2));
+    assert!(turn.own_begins(), "the turn is free again");
+    host.stop().await;
+}
+
 #[tokio::test]
 async fn a_download_is_cancelled_before_the_device_hears_of_the_update() {
     let server = Server::start().await;

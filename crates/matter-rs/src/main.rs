@@ -62,12 +62,16 @@ mod pairing_qr;
 mod pairing_state;
 #[cfg(feature = "role-bridge")]
 mod reload;
+#[cfg(feature = "self-update")]
+mod self_update;
 mod service;
 mod signals;
 #[cfg(all(feature = "role-bridge", unix))]
 mod terminal;
 #[cfg(all(feature = "thread-radio", unix))]
 mod thread_agent;
+#[cfg(any(feature = "self-update", feature = "role-controller"))]
+mod update_turn;
 
 use crate::identity::{ServiceEnvironment, node_identity};
 use clap::error::ErrorKind;
@@ -84,6 +88,7 @@ const EXIT_FAILURE: u8 = 1;
     feature = "role-controller",
     feature = "thread",
     feature = "ble",
+    feature = "self-update",
     target_os = "linux"
 )))]
 const EXIT_USAGE: u8 = 2;
@@ -214,6 +219,21 @@ enum Command {
         json: bool,
         #[command(subcommand)]
         command: ThreadCommand,
+    },
+    /// Show what the running service does about updates of itself over Matter, and confirm
+    /// or end one (Cargo feature `self-update`, Unix); see --help.
+    #[cfg(feature = "self-update")]
+    #[command(name = "self-update", long_about = SELF_UPDATE_ABOUT)]
+    SelfUpdate {
+        /// The state directory of the running service. Without it, the state directory of
+        /// the configuration file is used.
+        #[arg(long, global = true, value_name = "PATH")]
+        state_dir: Option<PathBuf>,
+        /// Print the answer, or the error, as one line of JSON.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        command: SelfUpdateCommand,
     },
     /// Keep and switch the groups of the controller of the running service (Cargo features
     /// `role-controller` and `groups`, Unix): several devices that one message switches;
@@ -870,6 +890,50 @@ enum NodeAdminsCommand {
     },
 }
 
+#[cfg(feature = "self-update")]
+#[derive(Debug, Subcommand)]
+enum SelfUpdateCommand {
+    /// Show whether the node takes updates of matter-rs, what is going on, the offer that
+    /// waits for a confirmation, how the last attempt ended and what the update helper says.
+    Status,
+    /// Ask the providers the ecosystems named whether there is a newer release, now.
+    Check,
+    /// With `confirm = "local"`: install what is offered during the next minutes without a
+    /// further confirmation. The window closes with the first installation.
+    Allow {
+        /// How long the window stays open, in minutes (1 to 1440). Without it: 15.
+        #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u32).range(1..=1440))]
+        minutes: Option<u32>,
+    },
+    /// With `confirm = "local"`: install the update that is offered and has this version.
+    Install {
+        /// The version, as `status` shows it: its text (`1.2.4`) or its number.
+        #[arg(value_name = "VERSION")]
+        version: String,
+    },
+    /// End what is under way (a question, a download, an image the update helper has not
+    /// taken yet), forget the offer and close the window.
+    Cancel,
+}
+
+/// The long help of `self-update`.
+#[cfg(feature = "self-update")]
+const SELF_UPDATE_ABOUT: &str = "Show what the running service does about updates of itself over Matter, and confirm or end one.
+
+With `[self_update] enabled = true` and the update helper switched on (`sudo matter-rs-update enable`), the node is an OTA requestor: an ecosystem or another controller it is paired with can offer it a newer release of matter-rs. The service downloads an offered image, looks at it and hands it to the update helper, which checks its signature, installs it and goes back to the version before when the new one does not start. The service never changes its program itself, and only releases signed with the keys the helper was built with are installed.
+
+`status` prints the installed version, whether the node takes updates and why not, the state of an update, the providers the ecosystems named, an offer that waits for a confirmation, how the last attempt ended, and what the update helper says. `check` asks the providers now instead of once a day.
+
+Whose confirmation an installation needs is `self_update.confirm`. With \"administrator\", the default, the confirmation is given where the update is offered, in the ecosystem, and `allow` and `install` are refused here. With \"local\" nothing is installed unless it is confirmed here: `install <version>` installs the offer `status` shows, and asks the provider again first, so that nothing else is installed when the offer has changed by then; `allow` opens a window of some minutes in which whatever is offered is installed, and which closes with the first installation.
+
+`cancel` ends what is under way in every state, forgets the offer and closes the window. Only an image the update helper has taken cannot be taken back; the command says so.
+
+It works in bridge and in controller mode. The command finds the service like `matter-rs fabrics` does, through matter-rs.pid in the state directory: it leaves its request in self-update.request there, sends SIGURG, waits up to 10 seconds for self-update.result, prints what it says and removes it. Run it as root or as the user of the service. The management API offers the same under /api/v1/self-update.
+
+Not available on Windows, which has no such signal.
+
+Exit codes: 0 when the service did it; 1 when it refused, no service runs on the state directory or it did not answer; 2 on wrong usage, on Windows and in a build without the Cargo feature `self-update`. With --json a refusal is printed as {\"error\": {\"code\", \"message\"}} with one of the codes self_update_off, update_in_progress, no_provider, unknown_offer, confirmation_not_local, too_late, invalid_request and self_update_unavailable.";
+
 #[cfg(feature = "role-bridge")]
 #[derive(Debug, Subcommand)]
 enum FabricsCommand {
@@ -989,12 +1053,22 @@ enum ImportLayout {
 }
 
 fn main() -> ExitCode {
-    #[cfg(all(feature = "role-controller", feature = "thread", feature = "ble"))]
+    #[cfg(all(
+        feature = "role-controller",
+        feature = "thread",
+        feature = "ble",
+        feature = "self-update"
+    ))]
     let cli = Cli::parse();
     // A build without the controller, Thread networks or Bluetooth has nothing of the command
     // that operates them, not even its name; it still answers with the reason instead of as
     // an unknown command.
-    #[cfg(not(all(feature = "role-controller", feature = "thread", feature = "ble")))]
+    #[cfg(not(all(
+        feature = "role-controller",
+        feature = "thread",
+        feature = "ble",
+        feature = "self-update"
+    )))]
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         if error.kind() == ErrorKind::InvalidSubcommand {
             #[cfg(not(feature = "role-controller"))]
@@ -1010,6 +1084,14 @@ fn main() -> ExitCode {
                 eprintln!(
                     "error: this build keeps no Thread networks (feature `thread`); `matter-rs \
                      thread` needs a build that has it"
+                );
+                std::process::exit(i32::from(EXIT_USAGE));
+            }
+            #[cfg(not(feature = "self-update"))]
+            if std::env::args().any(|argument| argument == "self-update") {
+                eprintln!(
+                    "error: this build takes no updates of itself (feature `self-update`); \
+                     `matter-rs self-update` needs a build that has it"
                 );
                 std::process::exit(i32::from(EXIT_USAGE));
             }
@@ -1094,6 +1176,12 @@ fn main() -> ExitCode {
             json,
             command,
         } => thread(cli.config, state_dir, json, command),
+        #[cfg(feature = "self-update")]
+        Command::SelfUpdate {
+            state_dir,
+            json,
+            command,
+        } => own_updates(cli.config, state_dir, json, command),
         #[cfg(all(feature = "role-controller", feature = "groups"))]
         Command::Groups {
             state_dir,
@@ -1661,6 +1749,42 @@ fn commissioning_window(
     ExitCode::from(EXIT_USAGE)
 }
 
+/// Asks the running service about the updates of itself.
+#[cfg(all(feature = "self-update", unix))]
+fn own_updates(
+    config: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
+    json: bool,
+    command: SelfUpdateCommand,
+) -> ExitCode {
+    use self_update::Request;
+    let request = match command {
+        SelfUpdateCommand::Status => Request::Status,
+        SelfUpdateCommand::Check => Request::Check,
+        SelfUpdateCommand::Allow { minutes } => Request::Allow { minutes },
+        SelfUpdateCommand::Install { version } => Request::Install { version },
+        SelfUpdateCommand::Cancel => Request::Cancel,
+    };
+    self_update::cli::run(config, state_dir, json, &request)
+}
+
+/// Windows has no signal to reach the service with; the subcommand is kept, so that it answers
+/// with the reason instead of as an unknown command.
+#[cfg(all(feature = "self-update", not(unix)))]
+fn own_updates(
+    _config: Option<PathBuf>,
+    _state_dir: Option<PathBuf>,
+    _json: bool,
+    _command: SelfUpdateCommand,
+) -> ExitCode {
+    eprintln!(
+        "error: `matter-rs self-update` is not supported on Windows: it reaches the running \
+         service with a signal only Unix has. The management API offers the same under \
+         /api/v1/self-update"
+    );
+    ExitCode::from(EXIT_USAGE)
+}
+
 /// Asks the running service for its fabrics, or to leave one.
 #[cfg(all(feature = "role-bridge", unix))]
 fn node_fabrics(
@@ -1797,6 +1921,9 @@ fn enabled_features() -> Vec<&'static str> {
     }
     if cfg!(feature = "thread-radio") {
         features.push("thread-radio");
+    }
+    if cfg!(feature = "self-update") {
+        features.push("self-update");
     }
     features
 }
