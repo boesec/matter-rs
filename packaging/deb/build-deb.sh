@@ -3,7 +3,7 @@
 # tree with dpkg-deb.
 #
 # Usage: packaging/deb/build-deb.sh BINARY DEB_ARCH VERSION OUT_DIR HELPER
-#   DEB_ARCH  amd64 or arm64
+#   DEB_ARCH  amd64, arm64 or armhf (ARMv7 or newer, hard float)
 #   VERSION   the workspace version, the one BINARY was built with: the update helper compares
 #             the version of the package with what the running service says it is. A
 #             pre-release suffix "-rc1" becomes "~rc1" so that it sorts before the release
@@ -78,6 +78,11 @@ sed -e "s/@VERSION@/$deb_version/" -e "s/@ARCH@/$arch/" "$here/control.in" >"$st
 for script in postinst prerm postrm; do
     install -m 0755 "$here/$script" "$stage/DEBIAN/$script"
 done
+# Systems on ARMv6 boards call their architecture armhf too, and would take this package; its
+# programs are for ARMv7 and would only crash there.
+if [ "$arch" = armhf ]; then
+    install -m 0755 "$here/preinst-armhf" "$stage/DEBIAN/preinst"
+fi
 # The configuration is generated on the target, so there is no conffile.
 
 mkdir -p "$out"

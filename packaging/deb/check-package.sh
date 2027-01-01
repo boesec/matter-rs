@@ -14,10 +14,12 @@ binary="${3:?}"
 helper="${4:?usage: check-package.sh DEB DEB_ARCH BINARY HELPER}"
 
 case "$arch" in
-    amd64) machine="x86-64" ;;
-    arm64) machine="ARM aarch64" ;;
+    amd64 | arm64) scripts="postinst prerm postrm" ;;
+    # The one package with a preinst: it refuses a processor older than ARMv7.
+    armhf) scripts="preinst postinst prerm postrm" ;;
     *) echo "unknown architecture $arch" >&2; exit 2 ;;
 esac
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -76,22 +78,16 @@ for unit in matter-rs-update.service matter-rs-update.path; do
 done
 
 control_files="$(dpkg-deb --ctrl-tarfile "$deb" | tar -t)"
-for script in postinst prerm postrm; do
+for script in $scripts; do
     grep -q "^\./$script\$" <<<"$control_files" || fail "missing $script"
 done
+if [ "$arch" != armhf ] && grep -q "^\./preinst\$" <<<"$control_files"; then
+    fail "a preinst in the package for $arch"
+fi
 if grep -q "conffiles" <<<"$control_files"; then fail "the package must not declare conffiles"; fi
 
-desc="$(file -b "$binary")"
-echo "$desc"
-grep -q "ELF 64-bit" <<<"$desc" || fail "not an ELF 64-bit binary"
-grep -q "$machine" <<<"$desc" || fail "binary is not $machine"
-grep -qE "statically linked|static-pie linked" <<<"$desc" || fail "binary is not static"
-
-desc="$(file -b "$helper")"
-echo "$desc"
-grep -q "ELF 64-bit" <<<"$desc" || fail "the update helper is not an ELF 64-bit binary"
-grep -q "$machine" <<<"$desc" || fail "the update helper is not $machine"
-grep -qE "statically linked|static-pie linked" <<<"$desc" || fail "the update helper is not static"
+"$here/check-elf.sh" "$binary" "$arch" "the binary"
+"$here/check-elf.sh" "$helper" "$arch" "the update helper"
 
 # What is in the package is what was checked.
 unpacked="$(mktemp -d)"
@@ -112,12 +108,13 @@ control="$unpacked/DEBIAN-control"
 mkdir "$control"
 dpkg-deb --control "$deb" "$control"
 code() { grep -v '^[[:space:]]*#' "$control/$1"; }
-for script in postinst prerm postrm; do
+for script in $scripts; do
     if code "$script" | grep -q "matter-rs-update\.service"; then
         fail "$script names the unit of the update helper"
     fi
 done
-if code postinst | grep -q "matter-rs-update"; then
+if code postinst | grep -q "matter-rs-update" ||
+    { [ "$arch" = armhf ] && code preinst | grep -q "matter-rs-update"; }; then
     fail "the installation touches the update helper or the unit that starts it"
 fi
 

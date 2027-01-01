@@ -1,0 +1,23 @@
+#!/bin/sh
+# Only in the armhf package: its programs need ARMv7 or newer. Raspberry Pi OS and Raspbian
+# call the ARMv6 boards (Raspberry Pi 1, Zero, Zero W) armhf too, so the package manager would
+# install it there, and nothing in it would run. Nothing is unpacked when this fails.
+#
+# The kernel names the processor: armv6l and older are refused, and everything else passes,
+# among them armv7l, and armv8l or aarch64 for a 32-bit system on a 64-bit kernel.
+set -e
+
+case "$1" in
+    install | upgrade)
+        machine="$(uname -m)"
+        case "$machine" in
+            armv[3-6]*)
+                echo "matter-rs: this processor is $machine. The armhf package needs ARMv7 or newer;" >&2
+                echo "ARMv6 boards (Raspberry Pi 1, Zero, Zero W) are not supported." >&2
+                exit 1
+                ;;
+        esac
+        ;;
+esac
+
+exit 0
