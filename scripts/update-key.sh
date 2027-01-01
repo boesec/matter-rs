@@ -8,8 +8,8 @@
 # be on storage that can be taken offline. Two directories are made in it:
 #
 #   DIRECTORY/for-github/     the SIGNING key. Its private part becomes the secret
-#                             UPDATE_SIGNING_KEY of the release workflow, which signs every
-#                             release with it.
+#                             UPDATE_SIGNING_KEY of the environment `release` at GitHub,
+#                             which the release workflow signs every release with.
 #   DIRECTORY/offline-only/   the RECOVERY key. Its private part never goes to GitHub or to any
 #                             other service. It signs a release by hand on the day the signing
 #                             key is lost or has to be replaced.
@@ -21,7 +21,9 @@
 # Afterwards, as the tool says for each key:
 #   1. the two lines it prints for RELEASE_KEYS go into crates/update-image/src/keys.rs (the
 #      `.public` files hold them too, so they can be handed to whoever edits the source);
-#   2. `gh secret set UPDATE_SIGNING_KEY < DIRECTORY/for-github/<name>.secret`;
+#   2. `gh secret set UPDATE_SIGNING_KEY --env release < DIRECTORY/for-github/<name>.secret`,
+#      after the environment `release` was created and limited to the tags `v*`
+#      (doc/self-update.md has the steps); never as a secret of the repository;
 #   3. DIRECTORY/offline-only/ is moved to offline storage, with a second copy elsewhere.
 set -euo pipefail
 

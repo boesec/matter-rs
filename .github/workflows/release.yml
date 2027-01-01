@@ -313,6 +313,12 @@ jobs:
     needs: [version, build]
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The signing key of the releases is a secret of the environment `release`, which the
+    # repository limits to tags `v*`. Only this job names it, and only for a pushed tag: a
+    # manual run or a run on a branch names no environment (GitHub would refuse the job) and
+    # signs with a key made in the job. An environment that does not exist yet is created by
+    # GitHub without a secret, so a tag pushed before it is set up says "no signing key".
+    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:

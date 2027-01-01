@@ -312,6 +312,13 @@ fn the_signing_key_is_used_in_one_step_of_a_pushed_tag() {
     assert_eq!(workflow.matches("UPDATE_SIGNING_KEY").count(), 2);
     let images = job(&workflow, "images");
     assert!(images.contains("secrets.UPDATE_SIGNING_KEY"));
+    // The secret is in an environment that only runs for a tag may use. The job names it for
+    // a pushed tag and for nothing else, and no other job names an environment at all.
+    assert_eq!(workflow.matches("\n    environment:").count(), 1);
+    assert!(
+        images.contains("\n    environment: ${{ github.ref_type == 'tag' && 'release' || '' }}\n"),
+        "the job does not name the environment for a tag only"
+    );
 
     let actions: Vec<&str> = images
         .lines()

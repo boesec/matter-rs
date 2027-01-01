@@ -441,9 +441,11 @@ fn new_key(directory: &Path, role: KeyRole) -> Result<String, String> {
     let keeping = match role {
         KeyRole::Signing => format!(
             "This is the SIGNING key: the release workflow signs every release with it.\n\
-             Give it to the workflow as the secret UPDATE_SIGNING_KEY, for example with\n\
-             \x20 gh secret set UPDATE_SIGNING_KEY < {}\n\
-             and keep a copy somewhere safe and offline. Never commit it, paste it into a chat\n\
+             Give it to the workflow as the secret UPDATE_SIGNING_KEY of the environment\n\
+             `release`, once that environment is limited to the tags `v*` (doc/self-update.md):\n\
+             \x20 gh secret set UPDATE_SIGNING_KEY --env release < {}\n\
+             Never as a secret of the repository, which every workflow run could read.\n\
+             Keep a copy somewhere safe and offline. Never commit it, paste it into a chat\n\
              or pass it as an argument.",
             secret_path.display()
         ),
@@ -862,7 +864,8 @@ mod tests {
         let signing = super::new_key(&directory, KeyRole::Signing).expect("a key pair");
         let recovery = super::new_key(&directory, KeyRole::Recovery).expect("a key pair");
         assert!(
-            signing.contains("SIGNING key") && signing.contains("gh secret set"),
+            signing.contains("SIGNING key")
+                && signing.contains("gh secret set UPDATE_SIGNING_KEY --env release < "),
             "{signing}"
         );
         assert!(recovery.contains("RECOVERY key") && recovery.contains("NEVER goes to GitHub"));

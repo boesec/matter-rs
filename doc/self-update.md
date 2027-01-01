@@ -258,7 +258,8 @@ version it can go back to. `cargo xtask update-image build` makes one and
 - **Two keys from the start.** The signing key is a secret of the release workflow. The
   recovery key is kept offline and signs a release by hand on the day the signing key is lost.
 - **The release workflow** (`.github/workflows/release.yml`, job `images`) signs the two
-  packages of a pushed tag with the secret `UPDATE_SIGNING_KEY` and verifies each image against
+  packages of a pushed tag with the secret `UPDATE_SIGNING_KEY` of the environment `release`
+  and verifies each image against
   the keys in the source, so a key that is not in the source fails the release instead of
   publishing images nobody accepts. Without the secret the job says so and the release has
   packages and tarballs only; an image without a signature is never written. A run started by
@@ -276,6 +277,37 @@ version it can go back to. `cargo xtask update-image build` makes one and
   `MATTER_RS_UPDATE_SIGNING_KEY_2`). Release C drops the old key and is signed with the new
   one. An installation of A that is offered C refuses it (`unknown key`) and gets there
   through B. Keep B available for as long as installations of A may exist.
+
+### Setting it up, once
+
+The owner of the releases does this, in this order. Until it is done a release says
+`no signing key`, succeeds, and has packages and tarballs only.
+
+1. **Create the environment.** In the repository at GitHub: Settings, Environments, New
+   environment, named `release`. Under "Deployment branches and tags" choose "Selected
+   branches and tags" and add one rule of the kind *tag* with the pattern `v*`. No required
+   reviewers: a release needs no approval beyond its tag. Do this before the secret exists.
+   GitHub creates an environment that a workflow names and that is not there, without any
+   limit; if a tag was pushed before this step, the environment exists already and only
+   needs the rule.
+2. **Make the two keys**, on a machine you trust, into a directory outside of every
+   repository and best on storage that can be taken offline:
+   `./scripts/update-key.sh /path/outside/of/git`. It makes `for-github/` (the signing key)
+   and `offline-only/` (the recovery key) and prints no private key.
+3. **Set the secret in the environment**, not in the repository, where every workflow run
+   could read it:
+   `gh secret set UPDATE_SIGNING_KEY --env release < /path/outside/of/git/for-github/<name>.secret`
+4. **Add the public keys to the source:** the two lines the script printed (the `.public`
+   files hold them too) go into `RELEASE_KEYS` in `crates/update-image/src/keys.rs`, and that
+   change is merged before the release is tagged. A release signed with a key that is not in
+   the source fails in the job `images`, and nothing is published.
+5. **Store the recovery key offline:** move `offline-only/` to storage that is not connected
+   to anything, keep a second copy in another place, and remove the `.secret` file of the
+   signing key from the machine once the secret is set and a copy of it is with the recovery
+   key.
+
+`gh workflow run release.yml --ref <branch>` is the dry run: it names no environment and
+signs with a key of its own.
 
 Two tests run the real thing in a container with systemd, with keys made for the run:
 `crates/updater/tests/container/run.sh` (the helper against every kind of image, file and power
