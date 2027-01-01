@@ -107,6 +107,11 @@ $steps = @(
     # before this one is the one without the radio.
     @{ Name = 'controller-thread-radio-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,thread-radio', '--all-targets', '--', '-D', 'warnings') },
     @{ Name = 'controller-thread-radio-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-controller,thread-radio'); TestMode = 'controller' },
+    # The bridge that takes updates of itself and nothing else optional: the updates of the
+    # service without a controller beside them, whose turn they would share, and without the
+    # management API, which is one of the two ways to them.
+    @{ Name = 'self-update-clippy'; Args = @('clippy', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge,self-update', '--all-targets', '--', '-D', 'warnings') },
+    @{ Name = 'self-update-test';   Args = @('test', '-p', 'matter-rs', '-p', 'matter-rs-config', '--no-default-features', '--features', 'role-bridge,self-update') },
     # Somebody who takes a single crate builds it without the features the binary turns on. The
     # configuration with the MQTT adapter and no role, the MQTT adapter with its configuration
     # types only and the adapter contract with its default features are linted, tests included.
