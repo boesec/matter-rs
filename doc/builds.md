@@ -61,6 +61,13 @@ with the default features and `role-controller,ble,host-wifi,ble-proxy,thread-ra
 cargo build --release --features role-controller,ble,host-wifi,ble-proxy,thread-radio,self-update
 ```
 
+A release has them for three architectures, as the package manager names them: `amd64`
+(x86_64), `arm64` (aarch64) and `armhf` (32-bit ARM with hard float, ARMv7 or newer; target
+`armv7-unknown-linux-musleabihf`). ARMv6 boards (Raspberry Pi 1, Zero, Zero W) are not
+supported, although their system calls itself `armhf` too: the `armhf` package refuses to
+install there, before anything is unpacked. The tarball has no such check. The optional package
+[`matter-rs-otbr`](otbr-package.md) exists for `amd64` and `arm64` only.
+
 So a package contains the full bridge, the controller, Bluetooth, the setting up of the
 machine's Wi-Fi by a commissioner, lent Bluetooth radios and the
 management API they come in through, Thread networks and the support for a Thread radio of the

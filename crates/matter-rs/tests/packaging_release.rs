@@ -1,6 +1,7 @@
 //! Pins what the release packages are: built with the controller, Bluetooth, lent radios, the
 //! Thread radio support and the updates of the service itself, the same in the container image, no shipped binary over the size limit, and a pre-release `.deb`
-//! whose version sorts before the release.
+//! whose version sorts before the release. And for which processors: amd64, arm64 and armhf,
+//! the last one from `ARMv7` on.
 //!
 //! The scripts are run with bash, so the tests are for Linux, where the packages are built.
 
@@ -49,16 +50,27 @@ fn describe(output: &Output) -> String {
     )
 }
 
-/// Builds a package of `version` with a stand-in for `dpkg-deb` that keeps the control file
-/// next to the package, and returns the package's file name and its `Version`.
-fn built_version(version: &str) -> (String, String) {
-    let directory = scratch(&format!("deb-{version}"));
+/// What `build-deb.sh` made, as far as the stand-in for `dpkg-deb` kept it.
+struct Built {
+    name: String,
+    control: String,
+    preinst: Option<String>,
+}
+
+/// Builds a package with a stand-in for `dpkg-deb` that keeps the control file in place of the
+/// package, and the `preinst` beside it where there is one.
+fn built_package(arch: &str, version: &str) -> Built {
+    let directory = scratch(&format!("deb-{arch}-{version}"));
     let tools = directory.join("tools");
     fs::create_dir(&tools).expect("create the tool directory");
     let stand_in = tools.join("dpkg-deb");
     // Called as `dpkg-deb --root-owner-group --build STAGE PACKAGE`.
-    fs::write(&stand_in, "#!/bin/sh\ncp \"$3/DEBIAN/control\" \"$4\"\n")
-        .expect("write the stand-in");
+    fs::write(
+        &stand_in,
+        "#!/bin/sh\ncp \"$3/DEBIAN/control\" \"$4\"\n\
+         [ ! -e \"$3/DEBIAN/preinst\" ] || cp \"$3/DEBIAN/preinst\" \"${4%/*}/../preinst\"\n",
+    )
+    .expect("write the stand-in");
     fs::set_permissions(&stand_in, fs::Permissions::from_mode(0o755))
         .expect("make the stand-in executable");
     let binary = directory.join("matter-rs");
@@ -73,7 +85,7 @@ fn built_version(version: &str) -> (String, String) {
     fs::write(&helper, "helper").expect("write a helper");
     let output = run(script("build-deb.sh")
         .arg(&binary)
-        .args(["amd64", version])
+        .args([arch, version])
         .arg(&out)
         .arg(&helper)
         .env("PATH", path));
@@ -84,18 +96,270 @@ fn built_version(version: &str) -> (String, String) {
         .collect();
     assert_eq!(packages.len(), 1, "{packages:?}");
     let control = read(&packages[0]);
-    let built = control
-        .lines()
-        .find_map(|line| line.strip_prefix("Version: "))
-        .expect("the control file has a version")
-        .to_owned();
+    let preinst = directory.join("preinst");
+    let preinst = preinst.exists().then(|| read(&preinst));
     let name = packages[0]
         .file_name()
         .expect("a file name")
         .to_string_lossy()
         .into_owned();
     let _ = fs::remove_dir_all(&directory);
-    (name, built)
+    Built {
+        name,
+        control,
+        preinst,
+    }
+}
+
+/// The value of one field of a control file.
+fn field<'a>(control: &'a str, name: &str) -> &'a str {
+    control
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+        .unwrap_or_else(|| panic!("the control file has no {name}"))
+}
+
+/// The file name and the `Version` of the amd64 package of `version`.
+fn built_version(version: &str) -> (String, String) {
+    let built = built_package("amd64", version);
+    let version = field(&built.control, "Version").to_owned();
+    (built.name, version)
+}
+
+#[test]
+fn only_the_armhf_package_has_the_script_that_refuses_older_processors() {
+    let script = read(&workspace_root().join("packaging/deb/preinst-armhf"));
+    for arch in ["amd64", "arm64", "armhf"] {
+        let built = built_package(arch, "1.2.0");
+        assert_eq!(field(&built.control, "Architecture"), arch);
+        assert_eq!(built.name, format!("matter-rs_1.2.0_{arch}.deb"));
+        let expected = (arch == "armhf").then_some(script.as_str());
+        assert_eq!(built.preinst.as_deref(), expected, "{arch}");
+    }
+}
+
+/// Runs the `preinst` of the armhf package as dpkg does, on a machine whose kernel names the
+/// processor `machine`.
+fn preinst_on(machine: &str, action: &str) -> Output {
+    let directory = scratch(&format!("preinst-{machine}-{action}"));
+    let uname = directory.join("uname");
+    fs::write(&uname, format!("#!/bin/sh\necho {machine}\n")).expect("write the stand-in");
+    fs::set_permissions(&uname, fs::Permissions::from_mode(0o755))
+        .expect("make the stand-in executable");
+    let path = format!(
+        "{}:{}",
+        directory.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let output = run(Command::new("sh")
+        .arg(workspace_root().join("packaging/deb/preinst-armhf"))
+        .arg(action)
+        .env("PATH", path));
+    let _ = fs::remove_dir_all(&directory);
+    output
+}
+
+#[test]
+fn an_armv6_board_is_refused_with_the_reason() {
+    for machine in ["armv6l", "armv5tel"] {
+        for action in ["install", "upgrade"] {
+            let output = preinst_on(machine, action);
+            assert!(!output.status.success(), "{}", describe(&output));
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                message.contains(&format!("this processor is {machine}"))
+                    && message.contains("ARMv7 or newer")
+                    && message.contains("Raspberry Pi 1, Zero, Zero W"),
+                "{}",
+                describe(&output)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_processor_of_armv7_or_newer_is_not_refused() {
+    // A 32-bit system on a 64-bit kernel is told armv8l, or aarch64.
+    for machine in ["armv7l", "armv8l", "aarch64"] {
+        let output = preinst_on(machine, "install");
+        assert!(output.status.success(), "{}", describe(&output));
+    }
+    // And what undoes an upgrade that failed never stands in the way.
+    let output = preinst_on("armv6l", "abort-upgrade");
+    assert!(output.status.success(), "{}", describe(&output));
+}
+
+/// A static ELF file that is only its headers, which is what `file` and the check read.
+fn elf(directory: &Path, name: &str, wide: bool, machine: u16, flags: u32) -> PathBuf {
+    let (header, entry): (u16, u16) = if wide { (64, 56) } else { (52, 32) };
+    let mut bytes = vec![0x7f, b'E', b'L', b'F', if wide { 2 } else { 1 }, 1, 1];
+    bytes.resize(16, 0);
+    // An executable for `machine`.
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&machine.to_le_bytes());
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    let word = |value: u16| {
+        let mut word = u64::from(value).to_le_bytes().to_vec();
+        word.truncate(if wide { 8 } else { 4 });
+        word
+    };
+    // Entry point, program headers right behind this one, no section headers.
+    bytes.extend(word(0));
+    bytes.extend(word(header));
+    bytes.extend(word(0));
+    bytes.extend_from_slice(&flags.to_le_bytes());
+    for value in [header, entry, 1, 0, 0, 0] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(bytes.len(), usize::from(header));
+    // One segment to load, and none that names a loader: static.
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.resize(usize::from(header + entry), 0);
+    let path = directory.join(name);
+    fs::write(&path, bytes).expect("write the file");
+    path
+}
+
+#[test]
+fn a_program_of_a_package_is_of_its_architecture_and_armhf_is_hard_float() {
+    let directory = scratch("elf");
+    let amd64 = elf(&directory, "amd64", true, 62, 0);
+    let arm64 = elf(&directory, "arm64", true, 183, 0);
+    // EABI version 5 with the hard-float and with the soft-float calling convention.
+    let armhf = elf(&directory, "armhf", false, 40, 0x0500_0400);
+    let armel = elf(&directory, "armel", false, 40, 0x0500_0200);
+    for (file, arch, refused_as) in [
+        (&amd64, "amd64", None),
+        (&arm64, "arm64", None),
+        (&armhf, "armhf", None),
+        (&armel, "armhf", Some("does not use the hard-float ABI")),
+        (&armhf, "arm64", Some("is not an ELF 64-bit file")),
+        (&armhf, "amd64", Some("is not an ELF 64-bit file")),
+        (&arm64, "armhf", Some("is not an ELF 32-bit file")),
+        (&arm64, "amd64", Some("is not built for amd64")),
+        (&amd64, "arm64", Some("is not built for arm64")),
+    ] {
+        let output = run(script("check-elf.sh").arg(file).args([arch, "the program"]));
+        let case = format!("{} as {arch}: {}", file.display(), describe(&output));
+        match refused_as {
+            None => assert!(output.status.success(), "{case}"),
+            Some(why) => {
+                assert!(!output.status.success(), "{case}");
+                assert!(
+                    String::from_utf8_lossy(&output.stderr).contains(&format!("the program {why}")),
+                    "{case}"
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&directory);
+}
+
+/// The release builds, checks and publishes three architectures; the border router agent stays
+/// at two.
+#[test]
+fn a_release_has_a_package_a_tarball_and_an_image_for_three_architectures() {
+    let workflow = read(&workspace_root().join(".github/workflows/release.yml"));
+    let build = job(&workflow, "build");
+    let values = |name: &str| -> Vec<&str> {
+        let prefix = format!("{name}: ");
+        build
+            .lines()
+            .map(|line| line.trim().trim_start_matches("- "))
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .filter(|value| !value.starts_with("${{"))
+            .collect()
+    };
+    let targets = values("target");
+    assert_eq!(
+        targets,
+        [
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "armv7-unknown-linux-musleabihf"
+        ]
+    );
+    assert_eq!(values("deb_arch"), ["amd64", "arm64", "armhf"]);
+    // The size checks are steps of every entry of the matrix.
+    for step in [
+        "name: Check the size of the binary\n        run:",
+        "name: Check the size of the update helper\n        run:",
+    ] {
+        assert!(build.contains(step), "no step `{step}`");
+    }
+
+    // The job of the images takes the packages of all of them: the name of each artifact
+    // matches its pattern, and none of the agent's does.
+    assert!(build.contains("name: packages-${{ matrix.target }}\n"));
+    assert!(job(&workflow, "images").contains("pattern: packages-*-linux-musl*\n"));
+    for target in targets {
+        assert!(target.contains("-linux-musl"), "{target}");
+    }
+
+    let checksums = job(&workflow, "checksums");
+    for expected in [
+        "test \"$(ls *.tar.gz | wc -l)\" = 3\n",
+        "test \"$(ls matter-rs_*.deb | wc -l)\" = 3\n",
+        "test \"$(ls matter-rs-otbr_*.deb | wc -l)\" = 2\n",
+        "test \"${#images[@]}\" = 0 || test \"${#images[@]}\" = 3\n",
+    ] {
+        assert!(checksums.contains(expected), "no `{expected}`");
+    }
+    assert!(job(&workflow, "otbr-build").contains("deb_arch: [amd64, arm64]\n"));
+}
+
+/// The armhf package is installed and its service started, under emulation, in an image that
+/// is pinned.
+#[test]
+fn the_armhf_package_is_started_under_emulation() {
+    let workflow = read(&workspace_root().join(".github/workflows/release.yml"));
+    let build = job(&workflow, "build");
+    let steps: Vec<&str> = build.split("\n      - ").collect();
+    let step = |what: &str| {
+        steps
+            .iter()
+            .find(|step| step.contains(what))
+            .unwrap_or_else(|| panic!("no step with {what}"))
+    };
+    for what in ["qemu-user-static", "packaging/deb/test-smoke.sh"] {
+        assert!(
+            step(what).contains("if: matrix.deb_arch == 'armhf'\n"),
+            "{what}"
+        );
+    }
+    let smoke = step("packaging/deb/test-smoke.sh");
+    assert!(
+        smoke.contains("\"$deb\" linux/arm/v7 \"$ARMHF_IMAGE\""),
+        "{smoke}"
+    );
+    assert!(
+        smoke.contains("ARMHF_IMAGE: docker.io/library/debian:trixie@sha256:"),
+        "{smoke}"
+    );
+
+    let test = read(&workspace_root().join("packaging/deb/test-smoke.sh"));
+    for expected in [
+        "apt-get install -y -qq --no-install-recommends /pkg/matter-rs.deb",
+        "matter-rs --version",
+        "matter-rs-update --version",
+        "matter-rs features",
+        "matter-rs validate",
+        "matter-rs run --config",
+        "matter-rs nodes --config \"$controller\" status",
+    ] {
+        assert!(test.contains(expected), "no `{expected}` in the test");
+    }
+}
+
+#[test]
+fn the_public_documents_name_the_architectures_and_the_boards_that_are_left_out() {
+    let root = workspace_root();
+    for name in ["README.md", "doc/builds.md", "doc/self-update.md"] {
+        let text = read(&root.join(name));
+        for expected in ["amd64", "arm64", "armhf", "ARMv6"] {
+            assert!(text.contains(expected), "{name} does not name {expected}");
+        }
+    }
 }
 
 /// `~` sorts before the end of a version in Debian, so `1.0.0~rc1` is older than `1.0.0`.
@@ -268,6 +532,9 @@ fn the_scripts_that_are_started_by_their_path_are_executable() {
         "check-package.sh",
         "check-size.sh",
         "test-install.sh",
+        "test-smoke.sh",
+        "check-elf.sh",
+        "preinst-armhf",
         "build-images.sh",
         "test-update.sh",
         "test-update-inside.sh",

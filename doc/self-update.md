@@ -317,9 +317,12 @@ This part is for whoever publishes releases.
 
 An update image is the `.deb` of a release in the Matter OTA file format, with a description
 that is signed: package, version, architecture, size and digest of the package, and the oldest
-version it can go back to. `cargo xtask update-image build` makes one and
-`cargo xtask update-image verify` checks one against the keys in the source;
-`packaging/deb/build-images.sh` does both for the packages of a release.
+version it can go back to. There is one image per architecture (`amd64`, `arm64`, `armhf`), and
+an installation takes only its own; ARMv6 boards have no package
+([release packages](builds.md#release-packages)) and so no updates.
+`cargo xtask update-image build` makes an image and `cargo xtask update-image verify` checks one
+against the keys in the source; `packaging/deb/build-images.sh` does both for the packages of a
+release.
 
 - **The keys.** The public keys a release trusts are constants in
   `crates/update-image/src/keys.rs` (`RELEASE_KEYS`). There is no other way to make a helper
@@ -329,10 +332,10 @@ version it can go back to. `cargo xtask update-image build` makes one and
   private key is written to one file and shown nowhere.
 - **Two keys from the start.** The signing key is a secret of the release workflow. The
   recovery key is kept offline and signs a release by hand on the day the signing key is lost.
-- **The release workflow** (`.github/workflows/release.yml`, job `images`) signs the two
-  packages of a pushed tag with the secret `UPDATE_SIGNING_KEY` of the environment `release`
-  and verifies each image against
-  the keys in the source, so a key that is not in the source fails the release instead of
+- **The release workflow** (`.github/workflows/release.yml`, job `images`) signs the
+  packages of a pushed tag (`amd64`, `arm64` and `armhf`, an image each) with the secret
+  `UPDATE_SIGNING_KEY` of the environment `release` and verifies each image against the keys in
+  the source, so a key that is not in the source fails the release instead of
   publishing images nobody accepts. Without the secret the job says so and the release has
   packages and tarballs only; an image without a signature is never written. A run started by
   hand signs with a key made in the job, names the files `*.TEST-KEY.ota` and publishes

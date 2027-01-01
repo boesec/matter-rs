@@ -109,8 +109,9 @@ the three kernel settings and what they mean for the machine.
 
 ## Installing and removing
 
-Every release has the package for `amd64` and `arm64`, beside the one of matter-rs. Its version is
-that of the OpenThread state, not of matter-rs.
+Every release has the package for `amd64` and `arm64`, beside the one of matter-rs (which also
+exists for `armhf`; this one does not). Its version is that of the OpenThread state, not of
+matter-rs.
 
 ```sh
 sudo apt install ./matter-rs-otbr_OTBR_VERSION_amd64.deb

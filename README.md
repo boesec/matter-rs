@@ -167,8 +167,18 @@ generated from the code, and a test fails when they are out of date.
 ## Installing
 
 Every release tag `v*` publishes a GitHub Release with a `.deb` and a static tarball per
-architecture (`x86_64` and `aarch64`, musl, no dependencies on the system's libc) and a
-`SHA256SUMS` file. Replace `VERSION` by the release version.
+architecture (musl, no dependencies on the system's libc) and a `SHA256SUMS` file. Replace
+`VERSION` by the release version.
+
+| `.deb` | Tarball | For |
+|---|---|---|
+| `amd64` | `x86_64-unknown-linux-musl` | PCs and servers |
+| `arm64` | `aarch64-unknown-linux-musl` | 64-bit ARM, such as a Raspberry Pi 3, 4 or 5 with a 64-bit system |
+| `armhf` | `armv7-unknown-linux-musleabihf` | 32-bit ARM with hard float, **ARMv7 or newer**, such as a Raspberry Pi 2 or later with a 32-bit system |
+
+**ARMv6 boards are not supported:** Raspberry Pi 1, Zero and Zero W. Their system calls its
+architecture `armhf` too; the `armhf` package refuses to install there, and the programs of the
+tarball do not run on them.
 
 The packages contain the bridge with the MQTT adapter, the controller, Bluetooth, the setting up
 of the machine's Wi-Fi by the commissioner that pairs the node over Bluetooth
@@ -186,7 +196,7 @@ shown over MQTT, and in the web UI of a build that has one.
 sha256sum --check --ignore-missing SHA256SUMS
 ```
 
-**Debian and Ubuntu (`.deb`, `amd64` or `arm64`).**
+**Debian and Ubuntu (`.deb`, `amd64`, `arm64` or `armhf`).**
 
 ```sh
 sudo apt install ./matter-rs_VERSION_amd64.deb
