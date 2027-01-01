@@ -226,7 +226,8 @@ jobs:
         if: matrix.deb_arch == 'armhf'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq qemu-user-static binfmt-support
+          sudo apt-get install -y -qq qemu-user-binfmt
+          sudo systemctl restart systemd-binfmt
           cat /proc/sys/fs/binfmt_misc/qemu-arm
           grep -qE '^flags: .*F' /proc/sys/fs/binfmt_misc/qemu-arm
 

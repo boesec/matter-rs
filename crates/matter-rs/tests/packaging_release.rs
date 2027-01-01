@@ -321,7 +321,7 @@ fn the_armhf_package_is_started_under_emulation() {
             .find(|step| step.contains(what))
             .unwrap_or_else(|| panic!("no step with {what}"))
     };
-    for what in ["qemu-user-static", "packaging/deb/test-smoke.sh"] {
+    for what in ["qemu-user-binfmt", "packaging/deb/test-smoke.sh"] {
         assert!(
             step(what).contains("if: matrix.deb_arch == 'armhf'\n"),
             "{what}"
