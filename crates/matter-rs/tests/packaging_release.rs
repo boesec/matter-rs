@@ -1,5 +1,5 @@
-//! Pins what the release packages are: built with the controller, Bluetooth, lent radios and the
-//! Thread radio support, the same in the container image, no shipped binary over the size limit, and a pre-release `.deb`
+//! Pins what the release packages are: built with the controller, Bluetooth, lent radios, the
+//! Thread radio support and the updates of the service itself, the same in the container image, no shipped binary over the size limit, and a pre-release `.deb`
 //! whose version sorts before the release.
 //!
 //! The scripts are run with bash, so the tests are for Linux, where the packages are built.
@@ -69,10 +69,13 @@ fn built_version(version: &str) -> (String, String) {
         tools.display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    let helper = directory.join("matter-rs-update");
+    fs::write(&helper, "helper").expect("write a helper");
     let output = run(script("build-deb.sh")
         .arg(&binary)
         .args(["amd64", version])
         .arg(&out)
+        .arg(&helper)
         .env("PATH", path));
     assert!(output.status.success(), "{}", describe(&output));
     let packages: Vec<PathBuf> = fs::read_dir(&out)
@@ -101,6 +104,12 @@ fn a_pre_release_version_sorts_before_the_release() {
     let (name, version) = built_version("1.0.0-rc1");
     assert_eq!(version, "1.0.0~rc1");
     assert_eq!(name, "matter-rs_1.0.0~rc1_amd64.deb");
+    // The spelling the running service names itself with to the update helper, which
+    // compares it with the version of the package.
+    assert_eq!(
+        matter_rs_update_image::package_version_of("1.0.0-rc1"),
+        version
+    );
 }
 
 #[test]
@@ -176,13 +185,14 @@ fn built_features(file: &str, variable: Option<&str>) -> Vec<String> {
 }
 
 #[test]
-fn packages_and_image_are_built_with_the_controller_and_both_radios() {
+fn packages_and_image_are_built_with_the_controller_both_radios_and_their_own_updates() {
     let expected = [
         "role-controller",
         "ble",
         "host-wifi",
         "ble-proxy",
         "thread-radio",
+        "self-update",
     ];
     assert_eq!(
         built_features(".github/workflows/release.yml", Some("FEATURES")),
@@ -258,6 +268,10 @@ fn the_scripts_that_are_started_by_their_path_are_executable() {
         "check-package.sh",
         "check-size.sh",
         "test-install.sh",
+        "build-images.sh",
+        "test-update.sh",
+        "test-update-inside.sh",
+        "matter-rs-update",
     ] {
         let path = workspace_root().join("packaging/deb").join(name);
         let mode = fs::metadata(&path)
@@ -266,4 +280,253 @@ fn the_scripts_that_are_started_by_their_path_are_executable() {
             .mode();
         assert_ne!(mode & 0o111, 0, "{name} is not executable");
     }
+}
+
+/// One job of the release workflow.
+fn job<'a>(workflow: &'a str, name: &str) -> &'a str {
+    let start = workflow
+        .find(&format!("\n  {name}:\n"))
+        .unwrap_or_else(|| panic!("no job {name}"));
+    let rest = &workflow[start + 1..];
+    // The next line with two spaces of indentation and a name begins the next job.
+    let end = rest
+        .match_indices("\n  ")
+        .map(|(at, _)| at)
+        .find(|at| {
+            rest[at + 3..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+                && *at > 0
+        })
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The signing key of the releases is named in one step of one job, which runs for a pushed
+/// tag only, restores no cache and uses no action but the checkout and the artefacts.
+#[test]
+fn the_signing_key_is_used_in_one_step_of_a_pushed_tag() {
+    let workflow = read(&workspace_root().join(".github/workflows/release.yml"));
+    assert_eq!(workflow.matches("secrets.UPDATE_SIGNING_KEY").count(), 1);
+    assert_eq!(workflow.matches("UPDATE_SIGNING_KEY").count(), 2);
+    let images = job(&workflow, "images");
+    assert!(images.contains("secrets.UPDATE_SIGNING_KEY"));
+
+    let actions: Vec<&str> = images
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- uses: "))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            "actions/checkout@v7",
+            "actions/download-artifact@v8",
+            "actions/upload-artifact@v7"
+        ]
+    );
+    assert!(!images.contains("cache"), "the job restores a cache");
+
+    // The step with the key: only for a tag, and it runs the one script.
+    let step = images
+        .split("\n      - ")
+        .find(|step| step.contains("secrets.UPDATE_SIGNING_KEY"))
+        .expect("the step");
+    assert!(step.contains("if: github.ref_type == 'tag'"), "{step}");
+    assert!(
+        step.contains("MATTER_RS_UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}"),
+        "{step}"
+    );
+    assert!(
+        step.contains("run: packaging/deb/build-images.sh dist \"$VERSION\"\n")
+            || step.ends_with("run: packaging/deb/build-images.sh dist \"$VERSION\""),
+        "{step}"
+    );
+    // The dry run is the other step, and it is not given the key.
+    let dry = images
+        .split("\n      - ")
+        .find(|step| step.contains("--dry-run"))
+        .expect("the dry run");
+    assert!(dry.contains("if: github.ref_type != 'tag'"), "{dry}");
+    assert!(!dry.contains("secrets."), "{dry}");
+    assert!(
+        dry.contains("$RUNNER_TEMP/"),
+        "the key of a dry run is made outside the checkout"
+    );
+
+    // The images are part of what the checksums and the release are made of.
+    let checksums = job(&workflow, "checksums");
+    assert!(checksums.contains("needs: [build, otbr-test, images]"));
+}
+
+/// The script that builds the images: the key comes from its environment and from nowhere
+/// else, nothing is written without one, and what was written is verified.
+#[test]
+fn update_images_are_signed_from_the_environment_and_verified() {
+    let directory = scratch("images");
+    // Without a key, and for a pre-release: nothing is written, and that is no failure.
+    for (version, said) in [
+        ("1.2.3", "no signing key: no update images"),
+        ("1.2.3-rc1", "pre-release 1.2.3-rc1: no update images"),
+    ] {
+        let mut command = script("build-images.sh");
+        command
+            .arg(&directory)
+            .arg(version)
+            .env_remove("MATTER_RS_UPDATE_SIGNING_KEY")
+            .env_remove("MATTER_RS_UPDATE_SIGNING_KEY_2");
+        if version.contains('-') {
+            // A key changes nothing for a pre-release.
+            command.env("MATTER_RS_UPDATE_SIGNING_KEY", "00");
+        }
+        let output = run(&mut command);
+        assert!(output.status.success(), "{}", describe(&output));
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(said),
+            "{}",
+            describe(&output)
+        );
+        assert_eq!(
+            fs::read_dir(&directory).expect("the directory").count(),
+            0,
+            "something was written"
+        );
+    }
+    // An image that is already there is not mixed with those of this run.
+    fs::write(directory.join("old.ota"), "old").expect("write a file");
+    let output = run(script("build-images.sh").arg(&directory).arg("1.2.3"));
+    assert!(!output.status.success(), "{}", describe(&output));
+    let _ = fs::remove_dir_all(&directory);
+
+    let text = read(&workspace_root().join("packaging/deb/build-images.sh"));
+    // Never as an argument: the tool is called without the key on its command line.
+    for line in text
+        .lines()
+        .filter(|line| line.contains("xtask update-image"))
+    {
+        assert!(!line.contains("SIGNING_KEY"), "{line}");
+    }
+    assert!(text.contains("xtask update-image verify \"$image\""));
+    assert!(text.contains("TEST-KEY.ota"));
+}
+
+/// The version the update images of a release name as the oldest one to go back to is a
+/// version, and not a newer one than the release itself.
+#[test]
+fn the_oldest_version_to_go_back_to_is_no_newer_than_the_release() {
+    let text = read(&workspace_root().join("packaging/deb/rollback-floor"));
+    let versions: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert_eq!(versions.len(), 1, "{versions:?}");
+    let floor = matter_rs_update_image::software_version_of(versions[0])
+        .expect("the floor is a version of a release");
+    let release = matter_rs_update_image::software_version_of(env!("CARGO_PKG_VERSION"))
+        .expect("the workspace version is one");
+    assert!(
+        floor <= release,
+        "{} is newer than this source",
+        versions[0]
+    );
+}
+
+/// The two tests that need a machine with systemd run in CI, in a container: the helper
+/// against every kind of file, power loss and a change of the key, and an update over Matter
+/// from one end to the other on both architectures of the packages. Both make their keys
+/// themselves: no workflow but the release names a secret.
+#[test]
+fn the_container_tests_of_the_updates_run_in_ci() {
+    let root = workspace_root();
+    let workflow = read(&root.join(".github/workflows/ci.yml"));
+    assert!(job(&workflow, "update-helper").contains("run: crates/updater/tests/container/run.sh"));
+    let chain = job(&workflow, "update-chain");
+    assert!(chain.contains("run: packaging/deb/test-update.sh"));
+    for runner in ["runner: ubuntu-24.04\n", "runner: ubuntu-24.04-arm\n"] {
+        assert!(
+            chain.contains(runner),
+            "the chain does not run on `{runner}`"
+        );
+    }
+    assert!(!workflow.contains("secrets."), "CI names a secret");
+
+    // The test of the helper: a change of the key from A over B to C, and C straight after A.
+    let helper = read(&root.join("crates/updater/tests/container/run.sh"));
+    for expected in [
+        "helper helper-both trusted next",
+        "helper helper-next next",
+        "update 1.9.2.ota refused \"unknown key\"",
+        "update 1.9.1.ota installed \"\" 1.9.1",
+        "update 1.9.2.ota installed \"\" 1.9.2",
+    ] {
+        assert!(helper.contains(expected), "no `{expected}` in the test");
+    }
+
+    // The chain: what takes part is the package of the release and its units, not copies.
+    let chain = read(&root.join("packaging/deb/test-update.sh"));
+    let inside = read(&root.join("packaging/deb/test-update-inside.sh"));
+    assert!(chain.contains(".github/workflows/release.yml"));
+    assert!(inside.contains("packaging/deb/build-deb.sh"));
+    for expected in [
+        "takes_none not-configured",
+        "takes_none helper-not-installed",
+        "takes_none helper-not-enabled",
+        "\"rolled back\"",
+        "\"700 matter-rs matter-rs\"",
+        "runuser -u matter-rs -- cat \"$home/status.json\"",
+    ] {
+        assert!(inside.contains(expected), "no `{expected}` in the scenario");
+    }
+    let container = root.join("crates/updater/tests/container");
+    for unit in ["matter-rs-update.path", "matter-rs-update.service"] {
+        assert!(
+            !container.join(unit).exists(),
+            "the test of the helper has a unit of its own again: {unit}"
+        );
+    }
+    let stub = read(&container.join("stub-package.sh"));
+    assert!(stub.contains("/repo/packaging/systemd/matter-rs-update.service"));
+}
+
+/// No key is made trusted at run time: the helper of a release reads no variable that could
+/// name one, and the program that does is never put into a package.
+#[test]
+fn only_the_program_for_tests_reads_a_key_from_its_build() {
+    let root = workspace_root();
+    let sources = root.join("crates/updater/src");
+    for entry in fs::read_dir(&sources).expect("the sources of the helper") {
+        let path = entry.expect("an entry").path();
+        let text = read(&path);
+        let named = text.contains("MATTER_RS_UPDATE_TEST_KEY");
+        let is_test_program = path.file_name().is_some_and(|name| name == "test_build.rs");
+        assert_eq!(
+            named,
+            is_test_program,
+            "{} and the key of a build for tests",
+            path.display()
+        );
+        assert!(
+            !text.contains("env::var(\"MATTER_RS_UPDATE_TEST_KEY")
+                && !text.contains("var_os(\"MATTER_RS_UPDATE_TEST_KEY"),
+            "{} reads a key at run time",
+            path.display()
+        );
+    }
+    let test_program = read(&sources.join("test_build.rs"));
+    assert_eq!(
+        test_program
+            .matches("option_env!(\"MATTER_RS_UPDATE_TEST_KEY")
+            .count(),
+        2
+    );
+    for script in ["build-deb.sh", "build-images.sh"] {
+        let text = read(&root.join("packaging/deb").join(script));
+        assert!(
+            !text.contains("test-build") && !text.contains("insecure-test-build"),
+            "{script} knows the program for tests"
+        );
+    }
+    let workflow = read(&root.join(".github/workflows/release.yml"));
+    assert!(!workflow.contains("insecure-test-build"));
 }

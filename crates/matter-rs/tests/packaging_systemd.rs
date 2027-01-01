@@ -579,3 +579,262 @@ fn the_package_never_changes_the_settings_of_bluez() {
         assert!(guide.contains(named), "the guide does not name {named}");
     }
 }
+
+// --- The update helper ---------------------------------------------------------------------
+
+/// The values of a key in a section of a unit.
+fn values_of<'a>(unit: &'a [(String, String, String)], section: &str, name: &str) -> Vec<&'a str> {
+    unit.iter()
+        .filter(|(in_section, key, _)| in_section == section && key == name)
+        .map(|(_, _, value)| value.as_str())
+        .collect()
+}
+
+/// The lines of a maintainer script that are no comments.
+fn code_of(script: &str) -> Vec<String> {
+    read(&workspace_root().join("packaging/deb").join(script))
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Updates of the service give the service nothing: its unit has the rights it had before
+/// there was an update helper. It writes below its state directory only, holds no capability,
+/// is in no further group, and nothing in it names the helper.
+#[test]
+fn the_unit_of_the_service_has_the_rights_it_had_before_the_update_helper() {
+    let unit = directives("matter-rs.service");
+    let service = |name: &str| values_of(&unit, "Service", name);
+    assert_eq!(service("User"), ["matter-rs"]);
+    assert_eq!(service("Group"), ["matter-rs"]);
+    assert_eq!(service("ReadWritePaths"), ["/var/lib/matter-rs"]);
+    assert_eq!(service("StateDirectory"), ["matter-rs"]);
+    assert_eq!(service("CapabilityBoundingSet"), [""]);
+    assert_eq!(service("AmbientCapabilities"), [""]);
+    assert_eq!(service("NoNewPrivileges"), ["yes"]);
+    assert_eq!(service("ProtectSystem"), ["strict"]);
+    assert_eq!(service("RestrictSUIDSGID"), ["yes"]);
+    for absent in [
+        "SupplementaryGroups",
+        "BindPaths",
+        "ExecStartPre",
+        "ExecStartPost",
+        "ExecStopPost",
+    ] {
+        assert!(service(absent).is_empty(), "{absent} is set");
+    }
+    let text = read(&workspace_root().join("packaging/systemd/matter-rs.service"));
+    assert!(
+        !text.contains("matter-rs-update"),
+        "the unit of the service names the update helper"
+    );
+}
+
+/// The unit of the helper: a program of root that is started by its path unit and by
+/// nothing else, without a network, with exactly this hardening.
+#[test]
+fn the_update_helper_runs_as_root_without_a_network_and_cannot_be_enabled() {
+    let unit = directives("matter-rs-update.service");
+    assert!(
+        unit.iter().all(|(section, ..)| section != "Install"),
+        "the unit of the helper can be enabled"
+    );
+    let service: Vec<(&str, &str)> = unit
+        .iter()
+        .filter(|(section, ..)| section == "Service")
+        .map(|(_, key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(
+        service,
+        [
+            ("Type", "oneshot"),
+            ("ExecStart", "/usr/lib/matter-rs/matter-rs-update run"),
+            ("TimeoutStartSec", "30min"),
+            ("UMask", "0077"),
+            ("NoNewPrivileges", "yes"),
+            ("PrivateNetwork", "yes"),
+            ("IPAddressDeny", "any"),
+            ("RestrictAddressFamilies", "AF_UNIX"),
+            ("PrivateTmp", "yes"),
+            ("PrivateDevices", "yes"),
+            ("ProtectHome", "yes"),
+            ("ProtectKernelTunables", "yes"),
+            ("ProtectKernelModules", "yes"),
+            ("ProtectKernelLogs", "yes"),
+            ("ProtectControlGroups", "yes"),
+            ("ProtectClock", "yes"),
+            ("ProtectHostname", "yes"),
+            ("RestrictNamespaces", "yes"),
+            ("RestrictRealtime", "yes"),
+            // No RestrictSUIDSGID: systemd takes `openat2` away with it, which is how the
+            // helper opens what the service wrote without ever following a link.
+            ("LockPersonality", "yes"),
+            ("MemoryDenyWriteExecute", "yes"),
+            ("SystemCallArchitectures", "native"),
+            ("SystemCallFilter", "@system-service"),
+            (
+                "CapabilityBoundingSet",
+                "CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID CAP_KILL"
+            ),
+        ],
+        "a change of the helper's rights is a decision, and this list says what was decided"
+    );
+}
+
+/// The helper is started for an image in the state directory of the package and while it
+/// has a journal, from two fixed paths: the ones the helper itself uses, and the directory
+/// the service of the package puts its images into.
+#[test]
+fn the_helper_is_started_for_an_image_where_the_service_of_the_package_puts_it() {
+    let path = directives("matter-rs-update.path");
+    assert_eq!(
+        values_of(&path, "Path", "PathExists"),
+        [
+            "/var/lib/matter-rs/self-update/offer.ota",
+            "/var/lib/matter-rs-update/journal"
+        ]
+    );
+    assert_eq!(
+        values_of(&path, "Path", "Unit"),
+        ["matter-rs-update.service"]
+    );
+    assert_eq!(values_of(&path, "Install", "WantedBy"), ["paths.target"]);
+    let watched: Vec<&str> = path
+        .iter()
+        .filter(|(section, ..)| section == "Path")
+        .map(|(_, key, _)| key.as_str())
+        .collect();
+    assert_eq!(watched, ["PathExists", "PathExists", "Unit"]);
+
+    // The state directory of the unit of the service is the one the helper looks into.
+    let service = directives("matter-rs.service");
+    assert_eq!(
+        values_of(&service, "Service", "Environment")
+            .iter()
+            .filter(|value| value.starts_with("XDG_STATE_HOME="))
+            .collect::<Vec<_>>(),
+        [&"XDG_STATE_HOME=/var/lib"]
+    );
+    let helper = read(&workspace_root().join("crates/updater/src/real.rs"));
+    for place in [
+        "PathBuf::from(\"/var/lib/matter-rs\")",
+        "offers: \"self-update\"",
+        "PathBuf::from(\"/var/lib/matter-rs-update\")",
+        "PathBuf::from(\"/usr/lib/matter-rs/matter-rs-update\")",
+        "PathBuf::from(\"/usr/bin/matter-rs\")",
+    ] {
+        assert!(helper.contains(place), "the helper does not use {place}");
+    }
+}
+
+/// During an update it is the helper that runs the maintainer scripts. A script that stopped
+/// or restarted the helper's unit would end the installation it is part of; one that enabled
+/// or started the watch for images would switch updates on without root having said so.
+#[test]
+fn the_maintainer_scripts_leave_the_update_helper_alone() {
+    for script in ["postinst", "prerm", "postrm"] {
+        for line in code_of(script) {
+            assert!(
+                !line.contains("matter-rs-update.service"),
+                "{script} names the unit of the helper: {line}"
+            );
+        }
+    }
+    for line in code_of("postinst") {
+        assert!(
+            !line.contains("matter-rs-update") && !line.contains("self-update"),
+            "the installation touches the update helper: {line}"
+        );
+    }
+    // A removal, and only a removal, stops and disables the watch, and takes away what the
+    // helper said about itself; an upgrade runs none of these lines.
+    let prerm = read(&workspace_root().join("packaging/deb/prerm"));
+    let (removal, _) = prerm
+        .split_once("remove|deconfigure)")
+        .expect("the part that stops the service");
+    let only_remove = removal
+        .split_once("    remove)\n")
+        .expect("a part for the removal alone")
+        .1;
+    for expected in [
+        "systemctl stop matter-rs-update.path",
+        "systemctl disable matter-rs-update.path",
+        "rm -f /var/lib/matter-rs-update/status.json",
+        "/var/lib/matter-rs-update/journal",
+        "exit 1",
+    ] {
+        assert!(
+            only_remove.contains(expected),
+            "a removal has no `{expected}`"
+        );
+    }
+    assert_eq!(
+        prerm.matches("matter-rs-update.path").count(),
+        only_remove.matches("matter-rs-update.path").count(),
+        "the watch for images is touched outside of a removal"
+    );
+    let purge = code_of("postrm").join("\n");
+    assert!(purge.contains("rm -rf /var/lib/matter-rs-update"));
+    assert!(
+        !purge.contains("rm -rf /var/lib/matter-rs\n")
+            && !purge.contains("rm -rf /var/lib/matter-rs "),
+        "a purge removes the state of the service"
+    );
+}
+
+/// The helper and its units are in the Debian package and in the tarball, and the package
+/// gives the helper no right beside its unit.
+#[test]
+fn both_packages_carry_the_update_helper_and_its_units() {
+    let build = read(&workspace_root().join("packaging/deb/build-deb.sh"));
+    for expected in [
+        "\"$stage/usr/lib/matter-rs/matter-rs-update\"",
+        "\"$stage/usr/sbin/matter-rs-update\"",
+        "\"$stage/usr/lib/systemd/system/matter-rs-update.service\"",
+        "\"$stage/usr/lib/systemd/system/matter-rs-update.path\"",
+        "\"$stage/usr/lib/systemd/system/matter-rs.service\"",
+    ] {
+        assert!(build.contains(expected), "build-deb.sh has no {expected}");
+    }
+    assert!(
+        !build.contains("\"$stage/lib/"),
+        "the package ships something below /lib"
+    );
+    let check = read(&workspace_root().join("packaging/deb/check-package.sh"));
+    for expected in [
+        "./usr/lib/matter-rs/matter-rs-update",
+        "./usr/lib/systemd/system/matter-rs-update.service",
+        "./usr/lib/systemd/system/matter-rs-update.path",
+        "setuid, setgid or sticky bit",
+        "MATTER_RS_UPDATE_TEST_",
+        "rules for sudo",
+    ] {
+        assert!(
+            check.contains(expected),
+            "check-package.sh has no {expected}"
+        );
+    }
+    let workflow = read(&workspace_root().join(".github/workflows/release.yml"));
+    for expected in [
+        "\"target/$TARGET/release/matter-rs-update\" \"dist/$name/\"",
+        "packaging/systemd/matter-rs-update.service",
+        "packaging/systemd/matter-rs-update.path",
+        "grep -qx \"$name/matter-rs-update\"",
+        "-p matter-rs-updater --bin matter-rs-update --target \"$TARGET\"",
+        "check-size.sh --limit 2000000 \"target/$TARGET/release/matter-rs-update\"",
+    ] {
+        assert!(workflow.contains(expected), "release.yml has no {expected}");
+    }
+    // The helper of a release is built without any feature of its crate.
+    let builds: Vec<&str> = workflow
+        .lines()
+        .filter(|line| line.contains("-p matter-rs-updater"))
+        .collect();
+    assert_eq!(builds.len(), 1, "{builds:?}");
+    assert!(!builds[0].contains("--features"), "{}", builds[0]);
+    // The command on the path of root is a file that starts the helper, not a link.
+    let command = read(&workspace_root().join("packaging/deb/matter-rs-update"));
+    assert!(command.contains("exec /usr/lib/matter-rs/matter-rs-update \"$@\""));
+}

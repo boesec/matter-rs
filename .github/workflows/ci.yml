@@ -1,4 +1,5 @@
-# Quality gate. Runs the same commands as scripts/check.sh and scripts/check.ps1.
+# Quality gate. Runs the same commands as scripts/check.sh and scripts/check.ps1, and two tests
+# of the updates of the service that need a machine with systemd: they run in a container.
 name: CI
 
 on:
@@ -15,6 +16,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Pinned tools of the static builds, the same as in release.yml and footprint.yml.
+  ZIGLANG_VERSION: 0.15.2
+  CARGO_ZIGBUILD_VERSION: 0.23.4
 
 jobs:
   fmt:
@@ -173,6 +177,90 @@ jobs:
           cargo clippy -p matter-rs-adapter-mqtt --no-default-features --all-targets -- -D warnings
           cargo clippy -p matter-rs-adapter-api --all-targets -- -D warnings
           cargo build --config "build.warnings='deny'" -p matter-rs-adapter-api --no-default-features --tests
+
+  # The update helper on a machine with systemd and dpkg: a container in which a helper built
+  # for tests installs stand-ins of the service, is given every kind of file that is no
+  # update, loses power at every step, and goes through a change of the key. Keys are made
+  # in the run and trusted by that one helper only.
+  update-helper:
+    name: update helper (container)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl
+      - name: Install, update, fail, lose power, change the key
+        run: crates/updater/tests/container/run.sh
+
+  # An update of the service over Matter from one end to the other, with the package a release
+  # would have: a controller offers a newer version to the installed bridge, the helper
+  # installs it, and a version that does not start is taken back. On both architectures of
+  # the packages. Keys are made in the run.
+  update-chain:
+    name: update over Matter (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "${{ matrix.target }}"
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/update-test
+          key: update-chain-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: update-chain-${{ matrix.target }}-
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install zig
+        run: |
+          python -m pip install "ziglang==${ZIGLANG_VERSION}"
+          python -m ziglang version
+
+      - name: Restore cargo-zigbuild
+        id: cargo-zigbuild-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cargo/bin/cargo-zigbuild
+          key: cargo-zigbuild-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_ZIGBUILD_VERSION }}
+
+      - name: Install cargo-zigbuild
+        if: steps.cargo-zigbuild-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-zigbuild --version "$CARGO_ZIGBUILD_VERSION"
+
+      - name: Save cargo-zigbuild
+        if: steps.cargo-zigbuild-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cargo/bin/cargo-zigbuild
+          key: ${{ steps.cargo-zigbuild-cache.outputs.cache-primary-key }}
+
+      - name: Install, switch on, take back, update
+        run: packaging/deb/test-update.sh
 
   deny:
     name: cargo-deny
