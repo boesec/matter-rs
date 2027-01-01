@@ -315,6 +315,8 @@ mod health;
 mod id;
 #[cfg(feature = "role-bridge")]
 mod node;
+#[cfg(feature = "role-bridge")]
+mod service_update;
 #[cfg(all(feature = "std", feature = "role-bridge"))]
 mod statistics;
 #[cfg(all(feature = "std", feature = "role-bridge"))]
@@ -341,6 +343,11 @@ pub use id::AdapterId;
 pub use matter_rs_engine::BoxFuture;
 #[cfg(feature = "role-bridge")]
 pub use node::{NodeIdentity, NodeInfo, NodeState, NodeStateWatch};
+#[cfg(feature = "role-bridge")]
+pub use service_update::{
+    EndedServiceUpdate, RunningServiceUpdate, ServiceUpdate, ServiceUpdateHost, ServiceUpdateHub,
+    ServiceUpdateRefused, ServiceUpdates, SoftwareVersion,
+};
 #[cfg(all(feature = "std", feature = "role-bridge"))]
 pub use statistics::{AdapterCounts, NodeCounts, ServiceStatistics};
 #[cfg(all(feature = "std", feature = "role-bridge"))]

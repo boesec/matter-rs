@@ -51,6 +51,8 @@ struct Inner {
     node: Arc<crate::node::NodeCell>,
     #[cfg(feature = "role-bridge")]
     commissioning: Arc<crate::commissioning::HostCell>,
+    #[cfg(feature = "role-bridge")]
+    service_updates: Arc<crate::service_update::ServiceUpdateCell>,
     #[cfg(feature = "role-controller")]
     controlled: Arc<crate::controlled::HubCell>,
     /// The supervisor that runs the adapter. Weak: a context an adapter leaves behind must not
@@ -237,6 +239,7 @@ mod bridge {
     use crate::error::Error;
     use crate::id::AdapterId;
     use crate::node::{NodeCell, NodeInfo};
+    use crate::service_update::{ServiceUpdateCell, ServiceUpdates};
     use crate::sync::Lock;
 
     /// What the adapter needs to work with devices: the bridge, the shared ownership table, its
@@ -255,6 +258,7 @@ mod bridge {
     pub(crate) struct Placement {
         pub(crate) node: Arc<NodeCell>,
         pub(crate) commissioning: Arc<HostCell>,
+        pub(crate) service_updates: Arc<ServiceUpdateCell>,
         #[cfg(feature = "role-controller")]
         pub(crate) controlled: Arc<crate::controlled::HubCell>,
         #[cfg(feature = "std")]
@@ -275,6 +279,7 @@ mod bridge {
                     devices: Arc::new(placement.devices),
                     node: placement.node,
                     commissioning: placement.commissioning,
+                    service_updates: placement.service_updates,
                     #[cfg(feature = "role-controller")]
                     controlled: placement.controlled,
                     #[cfg(feature = "std")]
@@ -295,6 +300,15 @@ mod bridge {
         #[must_use]
         pub fn commissioning(&self) -> CommissioningControl {
             CommissioningControl::new(self.inner.id.clone(), Arc::clone(&self.inner.commissioning))
+        }
+
+        /// The updates of the service itself, for an adapter that shows them to its side. `None`
+        /// when the host says nothing about them: the operator did not switch them on, or the
+        /// build has none. The host says so before its adapters start.
+        #[must_use]
+        pub fn service_updates(&self) -> Option<ServiceUpdates> {
+            let hub = self.inner.service_updates.get()?;
+            Some(ServiceUpdates::new(self.inner.id.clone(), hub))
         }
 
         /// The devices the product controls itself, for an adapter that shows them to its
@@ -929,6 +943,7 @@ mod tests {
                 super::bridge::Placement {
                     node: crate::node::NodeCell::new(),
                     commissioning: crate::commissioning::HostCell::new(),
+                    service_updates: crate::service_update::ServiceUpdateCell::new(),
                     #[cfg(feature = "role-controller")]
                     controlled: crate::controlled::HubCell::new(),
                     #[cfg(feature = "std")]
@@ -1173,6 +1188,7 @@ mod tests {
                 super::super::bridge::Placement {
                     node: Arc::clone(&ctx.inner.node),
                     commissioning: Arc::clone(&ctx.inner.commissioning),
+                    service_updates: Arc::clone(&ctx.inner.service_updates),
                     #[cfg(feature = "role-controller")]
                     controlled: Arc::clone(&ctx.inner.controlled),
                     #[cfg(feature = "std")]

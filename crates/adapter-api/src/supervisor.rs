@@ -73,6 +73,7 @@ use crate::error::Error;
 use crate::health::Health;
 use crate::id::AdapterId;
 use crate::node::{NodeCell, NodeIdentity, NodeInfo, NodeState};
+use crate::service_update::{ServiceUpdateCell, ServiceUpdateHub};
 use crate::statistics::{AdapterCounts, NodeCounts, ServiceStatistics};
 
 /// How long a commissioned node that starts may stay silent, by default, because its configured
@@ -174,6 +175,8 @@ pub(crate) struct Inner {
     node: Arc<NodeCell>,
     /// The host's control of the commissioning window, for the adapters.
     commissioning: Arc<HostCell>,
+    /// What the host says about updates of the service, for the adapters.
+    service_updates: Arc<ServiceUpdateCell>,
     /// The devices the product controls itself, for the adapters; empty without a controller.
     #[cfg(feature = "role-controller")]
     controlled: Arc<crate::controlled::HubCell>,
@@ -292,6 +295,7 @@ impl Supervisor {
                 running: AtomicBool::new(false),
                 node: NodeCell::new(),
                 commissioning: HostCell::new(),
+                service_updates: ServiceUpdateCell::new(),
                 #[cfg(feature = "role-controller")]
                 controlled: crate::controlled::HubCell::new(),
                 node_changed: Notify::new(),
@@ -552,6 +556,14 @@ impl Supervisor {
     /// ever; a host passes the requests to whoever owns the supervisor instead (a channel).
     pub fn set_commissioning_host(&self, host: Arc<dyn CommissioningHost>) {
         self.inner.commissioning.set(Some(host));
+    }
+
+    /// Shows the adapters the updates of the service itself: every adapter context that is
+    /// made from now on has them as
+    /// [`AdapterContext::service_updates`](crate::AdapterContext::service_updates). The host
+    /// feeds `hub`; without one the contexts have none.
+    pub fn set_service_updates(&self, hub: Arc<ServiceUpdateHub>) {
+        self.inner.service_updates.set(hub);
     }
 
     /// Offers the adapters the devices the product controls itself: every adapter context
@@ -1155,6 +1167,7 @@ async fn supervise(inner: Arc<Inner>, slot: Arc<Slot>) {
             Placement {
                 node: Arc::clone(&inner.node),
                 commissioning: Arc::clone(&inner.commissioning),
+                service_updates: Arc::clone(&inner.service_updates),
                 #[cfg(feature = "role-controller")]
                 controlled: Arc::clone(&inner.controlled),
                 supervisor: Arc::downgrade(&inner),
