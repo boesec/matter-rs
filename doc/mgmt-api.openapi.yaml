@@ -3558,7 +3558,8 @@ components:
           type: string
           description: Why not, when `enabled` is `false`.
           enum: [not-configured, helper-not-installed, helper-status-unreadable,
-                 helper-not-enabled, helper-not-ready, no-packages, no-requestor]
+                 helper-not-enabled, helper-not-ready, other-state-directory, no-packages,
+                 no-requestor]
         message:
           type: string
           description: The same for people.
@@ -3590,6 +3591,19 @@ components:
                   type: integer
                 version_string:
                   type: [string, "null"]
+        download:
+          description: |
+            How much of the image is here, in bytes, while it is downloaded and once its size
+            is known.
+          oneOf:
+            - type: "null"
+            - type: object
+              required: [done, size]
+              properties:
+                done:
+                  type: integer
+                size:
+                  type: integer
         providers:
           type: array
           description: The default providers the ecosystems named.

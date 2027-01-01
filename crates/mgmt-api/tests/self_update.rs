@@ -76,7 +76,8 @@ impl ManagementSource for UpdatingSource {
                 .push((String::from(op), Value::Object(arguments.clone())));
             match op {
                 "status" => Ok(json!({ "enabled": true, "state": "waiting-for-consent",
-                                       "offer": { "version": 1_001_001 } })),
+                                       "offer": { "version": 1_001_001 },
+                                       "download": { "done": 5, "size": 10 } })),
                 "check" => Ok(json!({ "asking": 1 })),
                 "allow" if arguments.get("minutes") == Some(&json!(5000)) => {
                     Err(refusal("invalid_request"))
@@ -175,6 +176,7 @@ async fn each_route_is_one_operation_of_the_source() {
     let answer = get(BASE).authorized().send(&app).await;
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
     assert_eq!(answer.json()["state"], "waiting-for-consent");
+    assert_eq!(answer.json()["download"], json!({ "done": 5, "size": 10 }));
     assert_no_secret(&answer.text, "GET /self-update");
 
     let answer = post("check").send(&app).await;
