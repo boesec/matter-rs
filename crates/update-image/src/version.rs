@@ -9,24 +9,40 @@
 /// followed another rule would never compare correctly. `None` for a text that is no such
 /// version or whose parts do not fit (major below 4000, minor below 1000, patch below 999).
 #[must_use]
-pub fn software_version_of(version: &str) -> Option<u32> {
-    let release = version.split(['-', '~', '+']).next()?;
-    let mut parts = release.split('.');
-    let major = number(parts.next()?)?;
-    let minor = number(parts.next()?)?;
-    let patch = number(parts.next()?)?;
-    if parts.next().is_some() || major >= 4_000 || minor >= 1_000 || patch >= 999 {
+pub const fn software_version_of(version: &str) -> Option<u32> {
+    let bytes = version.as_bytes();
+    // Major, minor and patch: digits only, at most four each, with a dot between them.
+    let mut parts = [0_u32; 3];
+    let mut part = 0;
+    let mut digits = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if byte.is_ascii_digit() {
+            if digits == 4 {
+                return None;
+            }
+            parts[part] = parts[part] * 10 + (byte - b'0') as u32;
+            digits += 1;
+        } else if byte == b'.' {
+            if digits == 0 || part == 2 {
+                return None;
+            }
+            part += 1;
+            digits = 0;
+        } else if matches!(byte, b'-' | b'~' | b'+') {
+            // A pre-release or build suffix: the release ends here.
+            break;
+        } else {
+            return None;
+        }
+        at += 1;
+    }
+    let [major, minor, patch] = parts;
+    if part != 2 || digits == 0 || major >= 4_000 || minor >= 1_000 || patch >= 999 {
         return None;
     }
     Some(major * 1_000_000 + minor * 1_000 + patch + 1)
-}
-
-/// A part of a version: digits only, at most four of them.
-fn number(text: &str) -> Option<u32> {
-    if text.is_empty() || text.len() > 4 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    text.parse().ok()
 }
 
 #[cfg(test)]

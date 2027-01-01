@@ -143,6 +143,7 @@ const RULES: &[(&str, &[&str])] = &[
             "matter-rs-paa",
             "matter-rs-ble-proxy",
             "matter-rs-thread-radio",
+            "matter-rs-update-image",
         ],
     ),
 ];

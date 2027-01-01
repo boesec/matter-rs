@@ -8,36 +8,19 @@ use matter_rs_config::{Environment, NodeConfig, Platform, SystemEnvironment};
 use matter_rs_engine::{Attestation, NodeIdentity, ProductId, SetupCredentials, VendorId};
 use matter_rs_engine_rsmatter::{check_attestation, check_setup_credentials};
 
-/// The version of this program as the number Matter asks for next to the text.
-pub(crate) const SOFTWARE_VERSION: u32 = software_version(
-    number(env!("CARGO_PKG_VERSION_MAJOR")),
-    number(env!("CARGO_PKG_VERSION_MINOR")),
-    number(env!("CARGO_PKG_VERSION_PATCH")),
-);
-
-/// The software version number of a release: `major` in millions, `minor` in thousands,
-/// `patch`, and one more, so that it is never 0, which 0.0.0 would be. It rises with every
-/// release; a pre-release has the number of the release it leads to.
+/// The version of this program as the number Matter asks for next to the text: the major
+/// version in millions, the minor version in thousands, the patch version, and one more, so
+/// that it is never 0, which 0.0.0 would be. It rises with every release; a pre-release has
+/// the number of the release it leads to.
 ///
-/// Changing this rule must never lower a number: Matter takes a higher one for the newer
-/// software. A version that does not fit fails the build.
-const fn software_version(major: u32, minor: u32, patch: u32) -> u32 {
-    assert!(major < 4_000 && minor < 1_000 && patch < 999);
-    major * 1_000_000 + minor * 1_000 + patch + 1
-}
-
-/// A part of the crate version as a number, at compile time.
-const fn number(text: &str) -> u32 {
-    let bytes = text.as_bytes();
-    let mut value = 0;
-    let mut at = 0;
-    while at < bytes.len() {
-        assert!(bytes[at].is_ascii_digit());
-        value = value * 10 + (bytes[at] - b'0') as u32;
-        at += 1;
-    }
-    value
-}
+/// The rule is the one of the update images (`matter_rs_update_image::software_version_of`),
+/// and it is taken from there: an image is for this program when its number is higher than
+/// this one, so the two must never differ. A version that does not fit fails the build.
+pub(crate) const SOFTWARE_VERSION: u32 =
+    match matter_rs_update_image::software_version_of(env!("CARGO_PKG_VERSION")) {
+        Some(number) => number,
+        None => panic!("the crate version has no software version number"),
+    };
 
 /// The identity of the configured node.
 pub(crate) fn node_identity(node: &NodeConfig, unique_id: String) -> NodeIdentity {
@@ -108,40 +91,22 @@ impl Environment for ServiceEnvironment {
 
 #[cfg(test)]
 mod tests {
-    use super::{SOFTWARE_VERSION, number, software_version};
+    use super::SOFTWARE_VERSION;
 
     #[test]
-    fn the_software_version_is_never_zero_and_rises_with_the_release() {
+    fn the_software_version_is_never_zero_and_is_that_of_the_crate_version() {
         assert_ne!(SOFTWARE_VERSION, 0);
-        let releases = [
-            (0, 0, 0),
-            (0, 0, 1),
-            (0, 0, 998),
-            (0, 1, 0),
-            (0, 1, 2),
-            (0, 10, 0),
-            (0, 999, 998),
-            (1, 0, 0),
-            (1, 2, 3),
-            (2, 0, 0),
-            (3_999, 999, 998),
-        ];
-        let numbers = releases.map(|(major, minor, patch)| software_version(major, minor, patch));
-        assert_eq!(numbers[0], 1);
-        assert_eq!(numbers[8], 1_002_004);
-        assert!(
-            numbers.windows(2).all(|pair| pair[0] < pair[1]),
-            "{numbers:?}"
-        );
-    }
-
-    #[test]
-    fn the_number_is_that_of_the_crate_version() {
-        let release = env!("CARGO_PKG_VERSION").split(['-', '+']).next().unwrap();
-        let parts: Vec<u32> = release.split('.').map(number).collect();
+        let parts: Vec<u32> = [
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH"),
+        ]
+        .iter()
+        .map(|part| part.parse().expect("a number"))
+        .collect();
         assert_eq!(
             SOFTWARE_VERSION,
-            software_version(parts[0], parts[1], parts[2])
+            parts[0] * 1_000_000 + parts[1] * 1_000 + parts[2] + 1
         );
     }
 }

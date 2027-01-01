@@ -194,6 +194,10 @@ ui = ["mgmt-api", "dep:matter-rs-ui"]
 [dependencies]
 matter-rs-engine = { workspace = true, features = ["std"] }
 matter-rs-engine-rsmatter = { workspace = true }
+# The rule that makes the software version number of a release, which the node announces
+# and an update image carries: one rule, in the crate of the image. With the feature
+# `self-update` the service also reads the manifest of an image with it.
+matter-rs-update-image = { workspace = true }
 matter-rs-bridge = { workspace = true, features = ["std"], optional = true }
 matter-rs-controller = { workspace = true, features = ["std"], optional = true }
 matter-rs-paa = { workspace = true, optional = true }
