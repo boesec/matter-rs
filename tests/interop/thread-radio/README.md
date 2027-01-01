@@ -5,7 +5,7 @@ D-Bus, so it runs in one podman container and is a shell script.
 
 ```sh
 packaging/otbr/build.sh amd64 dist
-cargo zigbuild --release -p matter-rs --features role-controller,ble,host-wifi,ble-proxy,thread-radio \
+cargo zigbuild --release -p matter-rs --features role-controller,ble,host-wifi,ble-proxy,thread-radio,self-update \
     --target x86_64-unknown-linux-musl
 tests/interop/thread-radio/run.sh target/x86_64-unknown-linux-musl/release/matter-rs \
     dist/matter-rs-otbr_*_amd64.deb dist/ot-rcp-amd64 dist/ot-cli-ftd-amd64

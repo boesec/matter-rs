@@ -165,6 +165,18 @@ pub(crate) fn compare(footprint: &Footprint, measurements: &[Measurement]) -> Ve
             ));
         }
     }
+    if let Some(helper) = &footprint.helper {
+        for (target, budget) in &helper.budget {
+            if let Some(value) = budget.get(Metric::BinarySize) {
+                budgeted.push((
+                    helper.name.clone(),
+                    target.clone(),
+                    Metric::BinarySize,
+                    value,
+                ));
+            }
+        }
+    }
     for (subject, budget, _) in footprint.scale_subjects() {
         for metric in [Metric::Rss, Metric::HeapPeak] {
             if let Some(value) = budget.get(metric) {

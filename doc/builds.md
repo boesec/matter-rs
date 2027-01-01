@@ -55,10 +55,10 @@ of [`footprint.toml`](../footprint.toml).
 ## Release packages
 
 The `.deb`, the tarball and the [container image](../packaging/container/Dockerfile) are built
-with the default features and `role-controller,ble,host-wifi,ble-proxy,thread-radio`:
+with the default features and `role-controller,ble,host-wifi,ble-proxy,thread-radio,self-update`:
 
 ```sh
-cargo build --release --features role-controller,ble,host-wifi,ble-proxy,thread-radio
+cargo build --release --features role-controller,ble,host-wifi,ble-proxy,thread-radio,self-update
 ```
 
 So a package contains the full bridge, the controller, Bluetooth, the setting up of the

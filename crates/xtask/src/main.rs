@@ -277,6 +277,14 @@ fn plan(footprint: &Footprint, cross: bool) -> Vec<(String, String, Metric)> {
     ] {
         plan.push((example.clone(), host.clone(), metric));
     }
+    if let Some(helper) = &footprint.helper {
+        plan.push((helper.name.clone(), host.clone(), Metric::BinarySize));
+        if cross {
+            for target in &footprint.cross_targets {
+                plan.push((helper.name.clone(), target.clone(), Metric::BinarySize));
+            }
+        }
+    }
     for (subject, _, heap_peak) in footprint.scale_subjects() {
         plan.push((subject.clone(), host.clone(), Metric::Rss));
         plan.push((subject.clone(), host.clone(), Metric::RssHighWater));
@@ -548,7 +556,8 @@ mod tests {
                         "ble",
                         "host-wifi",
                         "ble-proxy",
-                        "thread-radio"
+                        "thread-radio",
+                        "self-update",
                     ]
                 ),
             ]
@@ -626,6 +635,26 @@ mod tests {
                 metric
             )));
         }
+        // The update helper: its binary on every target, and nothing else of it.
+        let helper: Vec<(&str, Metric)> = plan
+            .iter()
+            .filter(|(subject, ..)| subject == "matter-rs-update")
+            .map(|(_, target, metric)| (target.as_str(), *metric))
+            .collect();
+        let mut expected: Vec<(&str, Metric)> = std::iter::once(&footprint.host_target)
+            .chain(&footprint.cross_targets)
+            .map(|target| (target.as_str(), Metric::BinarySize))
+            .collect();
+        expected.sort();
+        assert_eq!(helper, expected);
+        let helper = footprint.helper.as_ref().expect("the update helper");
+        for target in std::iter::once(&footprint.host_target).chain(&footprint.cross_targets) {
+            assert_eq!(
+                helper.budget[target].max_binary_bytes,
+                Some(2_000_000),
+                "{target}"
+            );
+        }
         // The controller is measured as what it is: in controller mode.
         let modes: Vec<Option<&str>> = footprint
             .profiles
@@ -660,7 +689,8 @@ mod tests {
                 ("onoff_node-scale", host.as_str(), Metric::HeapPeak),
             ]
         );
-        assert_eq!(plan.len(), 5 * 3 + 5 * 2 + 4 + 5);
-        assert_eq!(super::plan(&footprint, false).len(), 5 * 3 + 4 + 5);
+        // The update helper: its size on every target.
+        assert_eq!(plan.len(), 5 * 3 + 5 * 2 + 4 + 5 + 3);
+        assert_eq!(super::plan(&footprint, false).len(), 5 * 3 + 4 + 5 + 1);
     }
 }

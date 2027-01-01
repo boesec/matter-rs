@@ -43,7 +43,7 @@ docker run --rm --entrypoint sh "$image" -c \
 echo "== matter-rs features"
 features="$(docker run --rm "$image" features)"
 echo "$features"
-for feature in role-bridge role-controller ble ble-proxy mgmt-api thread thread-radio; do
+for feature in role-bridge role-controller ble ble-proxy mgmt-api thread thread-radio self-update; do
     if ! grep -qx "$feature" <<<"$features"; then
         echo "the image has no feature $feature" >&2
         exit 1

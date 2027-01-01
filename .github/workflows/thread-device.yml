@@ -59,7 +59,7 @@ env:
   # The service as the job `thread-radio` of the workflow Interop builds it, so the two share
   # their build cache: what the release packages contain on top of the default features.
   # The MQTT adapter is a default feature.
-  FEATURES: role-controller,ble,host-wifi,ble-proxy,thread-radio
+  FEATURES: role-controller,ble,host-wifi,ble-proxy,thread-radio,self-update
   # The machine of the scenario: Debian 13, by digest.
   SCENARIO_BASE: docker.io/library/debian:trixie@sha256:a6a49c76a9f57125e5351d1fabd20e68b6ee5a0d4a2346dc95e793f240f081c9
 

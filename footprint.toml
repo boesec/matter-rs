@@ -119,9 +119,9 @@ reference_binary_bytes = 7_097_944
 
 [[profile]]
 name = "release-package"
-description = "What the release packages contain: the default features and the controller with both radios, measured in controller mode with the ledger off (--features role-controller,ble,host-wifi,ble-proxy,thread-radio)"
+description = "What the release packages contain: the default features, the controller with both radios and the updates of the service itself, measured in controller mode with the ledger off (--features role-controller,ble,host-wifi,ble-proxy,thread-radio,self-update)"
 default_features = true
-features = ["role-controller", "ble", "host-wifi", "ble-proxy", "thread-radio"]
+features = ["role-controller", "ble", "host-wifi", "ble-proxy", "thread-radio", "self-update"]
 mode = "controller"
 
 # The stripped binary, and the resident set size of `matter-rs run` with the starter
@@ -188,3 +188,20 @@ reference_heap_peak_bytes = 927_703
 [scale.profile_budget]
 max_rss_bytes = 30_000_000
 reference_rss_bytes = 11_407_360
+
+# The update helper, the program of root that installs a signed update image (doc/self-update.md)
+# and that the release packages carry beside the service. It is built with `release-small` like
+# everything here; only the stripped binary is measured, on every target. Its limit is fixed
+# like those of the service, and `--bless` does not write it.
+[helper]
+package = "matter-rs-updater"
+name = "matter-rs-update"
+
+[helper.budget.x86_64-unknown-linux-gnu]
+max_binary_bytes = 2_000_000
+
+[helper.budget.aarch64-unknown-linux-musl]
+max_binary_bytes = 2_000_000
+
+[helper.budget.armv7-unknown-linux-musleabihf]
+max_binary_bytes = 2_000_000

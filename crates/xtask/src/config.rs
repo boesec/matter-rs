@@ -28,6 +28,23 @@ pub(crate) struct Footprint {
     pub(crate) example: Example,
     /// The scale case: the example and a profile with many devices.
     pub(crate) scale: Option<Scale>,
+    /// The update helper, the second program of the packages.
+    pub(crate) helper: Option<Helper>,
+}
+
+/// The update helper: a program of its own package that the release packages carry beside
+/// the service. Only the size of its binary is measured: it runs for the minutes of an
+/// installation, not all the time.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Helper {
+    /// The package the program belongs to.
+    pub(crate) package: String,
+    /// The program's name, and the subject of its measurements.
+    pub(crate) name: String,
+    /// The budgets by target.
+    #[serde(default)]
+    pub(crate) budget: BTreeMap<String, Budget>,
 }
 
 /// One build profile: a feature set of the service binary.
@@ -194,6 +211,11 @@ impl Footprint {
         if subject == self.example.name {
             return (target == self.host_target).then_some(&self.example.budget);
         }
+        if let Some(helper) = &self.helper
+            && subject == helper.name
+        {
+            return helper.budget.get(target);
+        }
         if let Some(budget) = self.scale_budget(subject) {
             return (target == self.host_target).then_some(budget);
         }
@@ -282,6 +304,29 @@ impl Footprint {
                 {
                     return Err(format!(
                         "profile {name}: {target} is a cross target, only its binary size is measured"
+                    ));
+                }
+            }
+        }
+        if let Some(helper) = &self.helper {
+            let name = helper.name.as_str();
+            if names.contains(&name) || name == self.example.name {
+                return Err(format!("helper: {name} is the name of another subject"));
+            }
+            for (target, budget) in &helper.budget {
+                if *target != self.host_target && !self.cross_targets.contains(target) {
+                    return Err(format!(
+                        "helper: {target} is neither the host target nor a cross target"
+                    ));
+                }
+                let binary_only = Budget {
+                    max_binary_bytes: budget.max_binary_bytes,
+                    reference_binary_bytes: budget.reference_binary_bytes,
+                    ..Budget::default()
+                };
+                if *budget != binary_only {
+                    return Err(String::from(
+                        "helper: only the size of its binary is measured",
                     ));
                 }
             }
@@ -406,6 +451,13 @@ impl Footprint {
         }
         if row.subject == self.example.name {
             return host.then_some(&mut self.example.budget);
+        }
+        if let Some(helper) = &mut self.helper
+            && row.subject == helper.name
+        {
+            let known = host || self.cross_targets.contains(&row.target);
+            return (known && row.metric == Metric::BinarySize)
+                .then(|| helper.budget.entry(row.target.clone()).or_default());
         }
         if let Some(scale) = &mut self.scale {
             if row.subject == scale.example_subject(&self.example) {
@@ -554,6 +606,25 @@ impl Footprint {
                 scale.profile_budget.reference_rss_bytes,
             );
         }
+        if let Some(helper) = &self.helper {
+            out.push('\n');
+            out.push_str(HELPER_COMMENT);
+            out.push_str("[helper]\n");
+            let _ = writeln!(out, "package = {}", quoted(&helper.package));
+            let _ = writeln!(out, "name = {}", quoted(&helper.name));
+            let empty = Budget::default();
+            for target in std::iter::once(&self.host_target).chain(&self.cross_targets) {
+                let budget = helper.budget.get(target).unwrap_or(&empty);
+                out.push('\n');
+                let _ = writeln!(out, "[helper.budget.{target}]");
+                render_key(&mut out, "max_binary_bytes", budget.max_binary_bytes);
+                render_reference(
+                    &mut out,
+                    "reference_binary_bytes",
+                    budget.reference_binary_bytes,
+                );
+            }
+        }
         out
     }
 }
@@ -611,6 +682,13 @@ const SCALE_COMMENT: &str = "\
 # with the devices configured for an MQTT adapter whose broker address has no broker listening
 # (a composed device with two `on-off-plug-in-unit` parts), the endpoint limit derived from the
 # configuration. The configuration is generated for the run.
+";
+
+const HELPER_COMMENT: &str = "\
+# The update helper, the program of root that installs a signed update image (doc/self-update.md)
+# and that the release packages carry beside the service. It is built with `release-small` like
+# everything here; only the stripped binary is measured, on every target. Its limit is fixed
+# like those of the service, and `--bless` does not write it.
 ";
 
 const SCALE_EXAMPLE_BUDGET_COMMENT: &str = "\

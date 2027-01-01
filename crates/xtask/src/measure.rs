@@ -10,7 +10,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::config::{Example, Footprint, Profile};
+use crate::config::{Example, Footprint, Helper, Profile};
 use crate::console::{Process, add_all, quit_and_read_heap_peak};
 use crate::report::{Measurement, Metric};
 use crate::scale;
@@ -171,6 +171,27 @@ fn build_profile(
         .join(&file);
     fs::copy(&built, &kept).map_err(|e| format!("copying {}: {e}", built.display()))?;
     Ok(kept)
+}
+
+/// Builds the update helper for `target` (the host when `None`) and returns its path.
+fn build_helper(
+    workspace: &Workspace,
+    helper: &Helper,
+    target: Option<&str>,
+) -> Result<PathBuf, String> {
+    let mut command = workspace.cargo(target.is_some());
+    command.args(["--package", &helper.package, "--bin", &helper.name]);
+    if let Some(target) = target {
+        command.args(["--target", target]);
+    }
+    let target_name = target.unwrap_or("host");
+    run_build(command, &format!("{} for {target_name}", helper.name))?;
+    let file = if target.is_some() {
+        helper.name.clone()
+    } else {
+        format!("{}{}", helper.name, std::env::consts::EXE_SUFFIX)
+    };
+    Ok(workspace.output_dir(target).join(file))
 }
 
 fn build_example(workspace: &Workspace, example: &Example) -> Result<PathBuf, String> {
@@ -477,6 +498,16 @@ pub(crate) fn measure_all(
         file_size(&example_binary)?,
     ));
 
+    if let Some(helper) = &footprint.helper {
+        let binary = build_helper(workspace, helper, None)?;
+        measurements.push(measurement(
+            &helper.name,
+            host,
+            Metric::BinarySize,
+            file_size(&binary)?,
+        ));
+    }
+
     for (profile, binary) in &binaries {
         let dir = workspace.scratch(&format!("run-{}", profile.name))?;
         let memory = service_memory(binary, &dir, "", profile.mode.is_some())?;
@@ -556,6 +587,15 @@ pub(crate) fn measure_all(
                 let binary = build_profile(workspace, profile, Some(target))?;
                 measurements.push(measurement(
                     &profile.name,
+                    target,
+                    Metric::BinarySize,
+                    file_size(&binary)?,
+                ));
+            }
+            if let Some(helper) = &footprint.helper {
+                let binary = build_helper(workspace, helper, Some(target))?;
+                measurements.push(measurement(
+                    &helper.name,
                     target,
                     Metric::BinarySize,
                     file_size(&binary)?,
