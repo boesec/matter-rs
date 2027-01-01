@@ -700,9 +700,10 @@ stat -c 'as nobody: %a %U %G %n' "$elsewhere/new" "$elsewhere/new/devices.toml"
 grep "cannot set the group" /tmp/import.log || { cat /tmp/import.log >&2; fail "no note about the group"; }
 [ "$(grep -c "cannot set the group" /tmp/import.log)" = 1 ] || fail "more than one note"
 rm -rf "$imported" /etc/matter-rs/import.toml "$elsewhere"
-# As its own user: the broker gave up root, and not every container engine lets root end
-# the process of another user.
-runuser -u mosquitto -- pkill -x mosquitto
+# The broker is of no use from here on. The container engine of the release workflow lets
+# nobody end it (`Permission denied`, as root and as its own user); it ends with the
+# container then, and nothing below depends on it.
+pkill -x mosquitto 2>/dev/null || true
 
 step "upgrade (second install of the same package) keeps the configuration"
 before="$(sha256sum "$cfg")"
