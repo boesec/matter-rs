@@ -1,7 +1,12 @@
 # Release packages: builds the service binary, with the controller, Bluetooth, lent Bluetooth
-# radios and the support for a Thread radio of the machine, for two static musl targets with cargo-zigbuild, packs a tarball and a .deb per target,
+# radios, the support for a Thread radio of the machine and the updates of the service itself, and the update helper, for two static musl targets with cargo-zigbuild, packs a tarball and a .deb per target,
 # tests the amd64 .deb in a Debian container, and writes SHA256SUMS over everything. No shipped
-# binary may be larger than 30,000,000 bytes (packaging/deb/check-size.sh). The optional package
+# binary may be larger than 30,000,000 bytes, and the update helper not larger than 2,000,000
+# (packaging/deb/check-size.sh). The job `images` wraps each .deb into a signed update image
+# (doc/self-update.md): on a tag with the signing key of the releases, and the release fails
+# when that key is not one the source trusts; without a key it says so and the release has
+# packages and tarballs only; on a manual run with a key made in the job, under names that say
+# so. An image without a signature is never written. The optional package
 # matter-rs-otbr (Thread border router agent, see doc/otbr-package.md) is built from its pinned
 # sources for the same two architectures, twice each to show that the build is reproducible, and
 # tested on both. A tag `v*` publishes the files as a GitHub Release (a pre-release while the
@@ -38,7 +43,7 @@ env:
   CARGO_ZIGBUILD_VERSION: 0.23.4
   # What the packages contain on top of the default features. The same list as in
   # packaging/container/Dockerfile.
-  FEATURES: role-controller,ble,host-wifi,ble-proxy,thread-radio
+  FEATURES: role-controller,ble,host-wifi,ble-proxy,thread-radio,self-update
 
 jobs:
   version:
@@ -137,15 +142,25 @@ jobs:
       - name: Build the binary
         run: cargo zigbuild --release --locked -p matter-rs --features "$FEATURES" --target "$TARGET"
 
+      # The program of a release: it trusts the release keys of the source and has no features.
+      - name: Build the update helper
+        run: cargo zigbuild --release --locked -p matter-rs-updater --bin matter-rs-update --target "$TARGET"
+
       - name: Check the size of the binary
         run: packaging/deb/check-size.sh "target/$TARGET/release/matter-rs"
+
+      - name: Check the size of the update helper
+        run: packaging/deb/check-size.sh --limit 2000000 "target/$TARGET/release/matter-rs-update"
 
       - name: Pack the tarball
         run: |
           name="matter-rs-${VERSION}-${TARGET}"
           mkdir -p "dist/$name"
-          install -m 0755 "target/$TARGET/release/matter-rs" "dist/$name/"
+          install -m 0755 "target/$TARGET/release/matter-rs" \
+            "target/$TARGET/release/matter-rs-update" "dist/$name/"
           install -m 0644 packaging/systemd/matter-rs.service \
+            packaging/systemd/matter-rs-update.service \
+            packaging/systemd/matter-rs-update.path \
             packaging/systemd/config-write.conf.example \
             packaging/dbus/matter-rs-bluetooth.conf \
             packaging/dbus/matter-rs-wifi.conf \
@@ -156,6 +171,9 @@ jobs:
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           contents="$(tar -tzf "dist/$name.tar.gz")"
           grep -qx "$name/config-write.conf.example" <<<"$contents"
+          grep -qx "$name/matter-rs-update" <<<"$contents"
+          grep -qx "$name/matter-rs-update.service" <<<"$contents"
+          grep -qx "$name/matter-rs-update.path" <<<"$contents"
           grep -qx "$name/matter-rs-bluetooth.conf" <<<"$contents"
           grep -qx "$name/49-matter-rs-wifi.rules" <<<"$contents"
           grep -qx "$name/matter-rs-wifi.conf" <<<"$contents"
@@ -168,20 +186,24 @@ jobs:
           rm -rf "dist/$name"
 
       - name: Build the .deb
-        run: packaging/deb/build-deb.sh "target/$TARGET/release/matter-rs" "$DEB_ARCH" "$VERSION" dist
+        run: |
+          packaging/deb/build-deb.sh "target/$TARGET/release/matter-rs" "$DEB_ARCH" "$VERSION" dist \
+            "target/$TARGET/release/matter-rs-update"
 
       - name: Check the .deb (architecture, contents, static ELF)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq file
           for deb in dist/*.deb; do
-            packaging/deb/check-package.sh "$deb" "$DEB_ARCH" "target/$TARGET/release/matter-rs"
+            packaging/deb/check-package.sh "$deb" "$DEB_ARCH" "target/$TARGET/release/matter-rs" \
+              "target/$TARGET/release/matter-rs-update"
           done
 
       - name: A pre-release version builds a .deb that sorts before the release
         run: |
           out="$(mktemp -d)"
-          packaging/deb/build-deb.sh "target/$TARGET/release/matter-rs" "$DEB_ARCH" "${VERSION%%-*}-rc1" "$out"
+          packaging/deb/build-deb.sh "target/$TARGET/release/matter-rs" "$DEB_ARCH" "${VERSION%%-*}-rc1" "$out" \
+            "target/$TARGET/release/matter-rs-update"
           built="$(dpkg-deb --field "$out"/*.deb Version)"
           echo "version of the pre-release package: $built"
           dpkg --compare-versions "$built" lt "${VERSION%%-*}"
@@ -282,9 +304,74 @@ jobs:
           path: dist/*.deb
           if-no-files-found: error
 
+  # The update images: each .deb wrapped into a Matter OTA file whose payload is signed. One
+  # runner, because signing does not depend on the architecture. No cache is restored and no
+  # action but the checkout and the artefacts runs here: the job that holds the signing key
+  # runs the tool of this repository and nothing else.
+  images:
+    name: update images
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        run: rustup toolchain install
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*-linux-musl
+          path: dist
+          merge-multiple: true
+
+      # A manual run: a key made here, in a directory outside of the checkout, and files named
+      # *.TEST-KEY.ota that no installation accepts. The signing key of the releases is not
+      # given to this step.
+      - name: Dry run with a throw-away key
+        if: github.ref_type != 'tag'
+        run: |
+          packaging/deb/build-images.sh dist "$VERSION" --dry-run "$RUNNER_TEMP/throw-away-key"
+          rm -rf "$RUNNER_TEMP/throw-away-key"
+          if ls dist/*.ota >/dev/null 2>&1; then
+            test -z "$(ls dist/*.ota | grep -v '\.TEST-KEY\.ota$')"
+          fi
+
+      # The one place the signing key of the releases is used: this step of a pushed tag. The
+      # script reads it from its environment, says when there is none (a fork, a repository
+      # without the secret) and then writes nothing, and fails when what it signed is not
+      # accepted under the release keys of the source.
+      - name: Sign the update images of the release
+        if: github.ref_type == 'tag'
+        env:
+          MATTER_RS_UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: packaging/deb/build-images.sh dist "$VERSION"
+
+      - name: No image without a signature that verifies
+        run: |
+          shopt -s nullglob
+          for image in dist/*.ota; do
+            case "$image" in
+              *.TEST-KEY.ota) test "$GITHUB_REF_TYPE" != tag ;;
+              *) cargo run --quiet --locked --package matter-rs-xtask -- update-image verify "$image" ;;
+            esac
+          done
+          mkdir images
+          for image in dist/*.ota; do mv "$image" images/; done
+          ls -l images
+          echo "update images: $(ls images | wc -l)" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-images
+          path: images/*
+          if-no-files-found: ignore
+
   checksums:
     name: checksums
-    needs: [build, otbr-test]
+    needs: [build, otbr-test, images]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -301,7 +388,11 @@ jobs:
           test "$(ls *.tar.gz | wc -l)" = 2
           test "$(ls matter-rs_*.deb | wc -l)" = 2
           test "$(ls matter-rs-otbr_*.deb | wc -l)" = 2
-          sha256sum *.tar.gz *.deb > SHA256SUMS
+          shopt -s nullglob
+          images=(*.ota)
+          # One image per package, or none at all (no signing key, or a pre-release).
+          test "${#images[@]}" = 0 || test "${#images[@]}" = 2
+          sha256sum *.tar.gz *.deb "${images[@]}" > SHA256SUMS
           cat SHA256SUMS
           sha256sum --check SHA256SUMS
 

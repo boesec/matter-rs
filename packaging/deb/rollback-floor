@@ -1,0 +1,7 @@
+# The lowest version of matter-rs that can be put back after an update to the release built
+# from this source: the oldest version that still reads everything this one stores in the
+# state directory while it is on trial. The update images of a release state it, signed, and
+# an installation older than this does not take the update over Matter (it is installed by
+# hand once). Raise it in the release that changes what is stored in a way an older version
+# cannot read; see doc/self-update.md.
+0.0.0
