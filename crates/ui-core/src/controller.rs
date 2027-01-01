@@ -16,6 +16,7 @@
 //!   radio.
 //! - [`Firmware`] is what is known of the firmware of a node, and the update the user is asked
 //!   about before it is installed.
+//! - [`OwnUpdates`] is the same for the service itself, which the status page shows.
 //! - [`Outside`] is the form of the settings that say how a node is shown to the outside.
 //! - [`words`] puts states, steps, findings, values and failures into words.
 
@@ -29,6 +30,7 @@ mod bluetooth;
 mod board;
 mod ecosystems;
 mod exposure;
+mod service_update;
 mod sharing;
 mod thread;
 mod update;
@@ -46,6 +48,10 @@ pub use ecosystems::{
 pub use exposure::{
     Bridged, Choice, ExposedPart, Exposure, MAX_TOPIC_BYTES, NewNode, NotExposed, Outcome, Outside,
     Question, Switch,
+};
+pub use service_update::{
+    ALLOW_MINUTES, DEFAULT_ALLOW_MINUTES, OwnAction, OwnAnswer, OwnQuestion, OwnState, OwnUpdates,
+    Provider, ServiceOffer, ServiceUpdate, ServiceUpdateEnd, fabric_name,
 };
 pub use sharing::{
     Admin, Administrators, Admins, DEFAULT_WINDOW_MINUTES, OpenedWindow, WINDOW_MINUTES, Window,
@@ -138,6 +144,8 @@ macro_rules! answers {
 }
 
 answers!(
+    ServiceUpdate,
+    OwnAnswer,
     Ecosystems,
     Controller,
     Nodes,

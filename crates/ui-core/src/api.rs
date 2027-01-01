@@ -377,6 +377,40 @@ impl Request {
         Self::new(Method::Delete, &format!("/controller/nodes/{node}/update"))
     }
 
+    /// `GET /self-update`: what the service does about updates of itself.
+    #[must_use]
+    pub fn own_updates() -> Self {
+        Self::new(Method::Get, "/self-update")
+    }
+
+    /// `POST /self-update/check`: asks the providers of the ecosystems now.
+    #[must_use]
+    pub fn check_own_updates() -> Self {
+        Self::new(Method::Post, "/self-update/check")
+    }
+
+    /// `POST /self-update/allow`: installs what is offered within `minutes`, which the user
+    /// has confirmed; [`OwnUpdates::confirmed`] makes it.
+    ///
+    /// [`OwnUpdates::confirmed`]: crate::controller::OwnUpdates::confirmed
+    pub(crate) fn allow_own_update(minutes: u64) -> Self {
+        Self::new(Method::Post, "/self-update/allow").with_json(&json!({ "minutes": minutes }))
+    }
+
+    /// `POST /self-update/install`: installs the offer of `version`, which the user has
+    /// confirmed; [`OwnUpdates::confirmed`] makes it.
+    ///
+    /// [`OwnUpdates::confirmed`]: crate::controller::OwnUpdates::confirmed
+    pub(crate) fn install_own_update(version: u64) -> Self {
+        Self::new(Method::Post, "/self-update/install").with_json(&json!({ "version": version }))
+    }
+
+    /// `POST /self-update/cancel`: ends what is under way.
+    #[must_use]
+    pub fn cancel_own_update() -> Self {
+        Self::new(Method::Post, "/self-update/cancel")
+    }
+
     /// `POST /controller/nodes/{node}/window`: opens a commissioning window on the device for
     /// `minutes`. The answer carries its code, this once.
     #[must_use]

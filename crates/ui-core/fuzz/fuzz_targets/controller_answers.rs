@@ -20,7 +20,7 @@ use matter_rs_ui_core::api::{Response, Status, parse};
 use matter_rs_ui_core::controller::{
     Administrators, Admins, Board, BorderRouters, Choice, Commissioning, Controller, Desk,
     Discovery, Exposure, Lending, Networks, NodeDetail, Nodes, OpenedRadio, OpenedWindow, Outcome,
-    Outside, Over, PageAddress, Plan, Presence, RadioChange, Removal, Survey, ThreadNetwork,
+    Outside, Over, OwnAction, OwnAnswer, OwnState, OwnUpdates, PageAddress, Plan, Presence, RadioChange, Removal, Survey, ThreadNetwork,
     ThreadNetworks, Window, words,
 };
 use matter_rs_ui_core::text::visible;
@@ -103,6 +103,27 @@ fuzz_target!(|data: &[u8]| {
             }
             assert!(!(admin.ours == Some(true) && admin.removal(2).is_some()));
         }
+    }
+    let mut own = OwnUpdates::default();
+    let number = own.ask();
+    own.answered(number, parse(&response));
+    if let Some(OwnState::Known(service)) = own.state() {
+        let mut said = vec![words::own_state(service).0, words::own_progress(service)];
+        said.extend(words::own_off(service));
+        said.extend(words::own_explained(service));
+        said.extend(service.last.as_ref().map(|last| words::own_ended(last).0));
+        for text in said {
+            assert!(!text.is_empty());
+            assert_eq!(visible(&text), text);
+        }
+        assert!(service.percent().is_none_or(|percent| percent <= 100));
+        let offered = service.offer.as_ref().and_then(|offer| offer.version.number);
+        own.confirm_install();
+        assert_eq!(own.confirmed().is_some(), offered.is_some());
+    }
+    for action in [OwnAction::Check, OwnAction::Allow, OwnAction::Install, OwnAction::Cancel] {
+        own.acted(action, &parse::<OwnAnswer>(&response));
+        assert!(own.notice().is_some_and(|(text, _)| !text.is_empty()));
     }
     let mut outside = Outside::default();
     let number = outside.ask();

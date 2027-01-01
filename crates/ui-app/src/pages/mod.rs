@@ -6,6 +6,7 @@ mod devices;
 mod ecosystems;
 mod exposure;
 mod forms;
+mod own_updates;
 mod pairing;
 mod radios;
 mod sharing;

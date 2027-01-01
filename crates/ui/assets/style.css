@@ -463,7 +463,8 @@ form.outside legend {
   padding: 0 0.3rem;
 }
 
-form.outside .actions {
+form.outside .actions,
+#own-updates .actions {
   align-items: center;
 }
 

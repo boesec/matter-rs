@@ -7,9 +7,11 @@
 use serde_json::Value;
 
 mod radios;
+mod service_update;
 mod update;
 
 pub use radios::*;
+pub use service_update::*;
 pub use update::*;
 
 use super::{

@@ -1,9 +1,10 @@
-//! The status page: the node, the adapters and the last reload.
+//! The status page: the node, the adapters, the last reload and the updates of the service.
 
 use leptos::prelude::*;
 use matter_rs_ui_core::api::{ReloadReport, Request, Status};
 use matter_rs_ui_core::text::{health, node_state, reload_summary, reload_tone, utc, yes_no};
 
+use super::own_updates::OwnUpdatesView;
 use super::{Badge, Diagnostics, FailureNote, Loaded, keep_current};
 use crate::session::Session;
 
@@ -21,6 +22,9 @@ pub(crate) fn StatusPage() -> impl IntoView {
             Some(Err(failure)) => view! { <FailureNote failure /> }.into_any(),
             Some(Ok(status)) => status_view(status).into_any(),
         }}
+        // Beside the status and not within it: the card keeps what it knows while the service
+        // restarts for an update and the status has no answer to show.
+        <OwnUpdatesView />
     }
 }
 
