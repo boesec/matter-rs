@@ -4316,7 +4316,9 @@ mod self_update {
 
     #[test]
     fn this_build_says_what_it_can() {
-        let result = load_text(&format!("{MINIMAL}[self_update]\nenabled = true\n"));
-        assert_eq!(result.is_ok(), cfg!(feature = "self-update"));
+        assert_eq!(
+            super::Build::current().self_update,
+            cfg!(feature = "self-update")
+        );
     }
 }

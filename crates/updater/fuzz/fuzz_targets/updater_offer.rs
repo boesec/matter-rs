@@ -215,6 +215,7 @@ fn offer(bytes: &[u8]) {
     let helper = Helper {
         version: "0.0.0",
         test_build: false,
+        enabled: true,
         trust: Trust::new(&*KEY, &[]),
         timing: Timing::default(),
     };
