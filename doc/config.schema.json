@@ -524,7 +524,7 @@
             },
             "ha_discovery": {
               "type": "boolean",
-              "description": "Announce the nodes that are shown on the broker to Home Assistant: one retained\ndiscovery message per node on `<ha_prefix>/device/<id>/config`. Off by default; with\n`false` the messages of an earlier run are deleted. The ids carry `name` with every\ncharacter other than letters, digits, `-` and `_` turned into `_`: two adapters on one\nbroker with one `ha_prefix` whose names give the same id are refused when at least one\nof them has this on.",
+              "description": "Announce the nodes that are shown on the broker to Home Assistant: one retained\ndiscovery message per node on `<ha_prefix>/device/<id>/config`, and one for matter-rs\nitself where it takes updates of itself (`[self_update] enabled = true`). Off by\ndefault; with `false` the messages of an earlier run are deleted. The ids carry `name`\nwith every character other than letters, digits, `-` and `_` turned into `_`: two\nadapters on one broker with one `ha_prefix` whose names give the same id are refused\nwhen at least one of them has this on.",
               "default": false
             },
             "ha_prefix": {
@@ -1109,12 +1109,12 @@
         },
         "confirm": {
           "$ref": "#/$defs/UpdateConfirmation",
-          "description": "Whose confirmation an installation needs. `\"administrator\"`: the node tells the\nprovider that it cannot ask anybody, so the provider offers only what its own user\nagreed to, and an offer counts as the confirmation: the install button of an ecosystem\nis enough. `\"local\"`: nothing is installed unless it was allowed here, with\n`matter-rs self-update allow` (a window of some minutes) or `matter-rs self-update\ninstall <version>` for an offer that was seen, or with the management API.",
+          "description": "Whose confirmation an installation needs. `\"administrator\"`: the node tells the\nprovider that it cannot ask anybody, so the provider offers only what its own user\nagreed to, and an offer counts as the confirmation: the install button of an ecosystem\nis enough. `\"local\"`: nothing is installed unless it was allowed here, with\n`matter-rs self-update allow` (a window of some minutes) or `matter-rs self-update\ninstall <version>` for an offer that was seen, with the management API, or over MQTT\nwith `mqtt_start`.",
           "default": "administrator"
         },
         "mqtt_start": {
           "type": "boolean",
-          "description": "Allow an installation to be started over MQTT. Off by default. It has no effect yet:\nthis version of matter-rs does not start updates of itself over MQTT, and the\nvalidation says so.",
+          "description": "Allow the installation of an update that is offered to be started over MQTT, with its\nversion on `<name>/set/update` of every MQTT adapter instance. Off by default: whoever\nmay write that topic on the broker can then start the update. It needs `confirm =\n\"local\"`, as `matter-rs self-update install` does; without it, or without an MQTT\nadapter, it has no effect and the validation says so. The state of an update is shown\non `<name>/status/update` whatever this says.",
           "default": false
         },
         "check": {

@@ -1191,12 +1191,12 @@ fn updates_of_the_service_are_accepted_with_the_feature() {
     let output = run(matter_rs().arg("validate").arg(&path));
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
 
-    // Starting over MQTT is a switch that is read and does nothing yet: said, not hidden.
+    // Starting over MQTT where nothing waits to be started: said, not hidden.
     let path = self_update_config(&directory, "enabled = true\nmqtt_start = true");
     let output = run(matter_rs().arg("validate").arg(&path));
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert!(
-        text(&output.stderr).contains("`self_update.mqtt_start` has no effect yet"),
+        text(&output.stderr).contains("`self_update.mqtt_start` has no effect: with"),
         "{}",
         describe(&output)
     );

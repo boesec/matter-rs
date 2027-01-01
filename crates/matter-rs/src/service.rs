@@ -768,6 +768,14 @@ async fn serve_bridge(
     // The update of a device and the update of the service itself take turns.
     #[cfg(any(feature = "self-update", feature = "role-controller"))]
     let update_turn = crate::update_turn::Turn::default();
+    // The adapters show the updates of the service where the configuration asks for them, and
+    // may start one where it says so. What there is to show is known once the node runs.
+    #[cfg(feature = "self-update")]
+    let update_hub = config.self_update.enabled.then(|| {
+        let hub = matter_rs_adapter_api::ServiceUpdateHub::new(config.self_update.mqtt_start);
+        adapters.supervisor.set_service_updates(Arc::clone(&hub));
+        hub
+    });
     if let Err(error) = start_adapters(&adapters.supervisor, &config) {
         let _ = adapters.supervisor.bridge().stop().await;
         #[cfg(feature = "role-controller")]
@@ -817,7 +825,12 @@ async fn serve_bridge(
             }) as Arc<dyn crate::self_update::Node>
         }),
         update_turn,
+        update_hub.clone(),
     ));
+    #[cfg(feature = "self-update")]
+    if let Some(hub) = update_hub {
+        crate::self_update::outward::serve(&self_updates, &hub);
+    }
     #[cfg(all(feature = "role-controller", unix))]
     let control_socket = controller.as_ref().and_then(|controller| {
         match crate::control::socket::Socket::bind(&state_dir, controller.service()) {

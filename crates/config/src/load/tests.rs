@@ -4273,15 +4273,53 @@ mod self_update {
         }
     }
 
-    /// The key is known, so that a file written for a later version loads; it says that it
-    /// does nothing.
     #[test]
-    fn starting_over_mqtt_is_accepted_and_said_to_have_no_effect() {
-        let loaded = loaded(&format!("{MINIMAL}[self_update]\nmqtt_start = true\n"));
-        assert!(loaded.config.self_update.mqtt_start);
+    fn starting_over_mqtt_warns_only_where_it_starts_nothing() {
+        let adapter = "[adapters.home]\nkind = \"mqtt\"\nurl = \"mqtt://b\"\n";
+        for (section, adapters, why) in [
+            ("", adapter, "`self_update.enabled`"),
+            (
+                "enabled = false\nconfirm = \"local\"\n",
+                adapter,
+                "`self_update.enabled`",
+            ),
+            ("enabled = true\n", adapter, "\"administrator\""),
+            (
+                "enabled = true\nconfirm = \"administrator\"\n",
+                adapter,
+                "\"administrator\"",
+            ),
+            (
+                "enabled = true\nconfirm = \"local\"\n",
+                "",
+                "no adapter of the kind `mqtt`",
+            ),
+        ] {
+            let loaded = loaded(&format!(
+                "{MINIMAL}{adapters}[self_update]\nmqtt_start = true\n{section}"
+            ));
+            assert!(loaded.config.self_update.mqtt_start);
+            let warnings: Vec<String> = warnings(&loaded)
+                .into_iter()
+                .filter(|warning| warning.contains("mqtt_start"))
+                .collect();
+            assert_eq!(warnings.len(), 1, "{section}: {warnings:?}");
+            assert!(
+                warnings[0].contains("has no effect") && warnings[0].contains(why),
+                "{section}: {warnings:?}"
+            );
+        }
+        let loaded = loaded(&format!(
+            "{MINIMAL}{adapter}[self_update]\nenabled = true\nconfirm = \"local\"\n\
+             mqtt_start = true\n"
+        ));
         let warnings = warnings(&loaded);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("has no effect yet"), "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| !warning.contains("mqtt_start")),
+            "{warnings:?}"
+        );
     }
 
     #[test]

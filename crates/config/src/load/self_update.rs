@@ -1,9 +1,9 @@
 //! The rules of the `[self_update]` section beyond its schema.
 
 use toml::Spanned;
-use toml::de::DeTable;
+use toml::de::{DeTable, DeValue};
 
-use super::{Build, bool_at, span_at};
+use super::{Build, bool_at, span_at, str_at};
 use crate::diagnostic::Collector;
 use crate::model::{ConfigFile, DEFAULT_SELF_UPDATE_IMAGE_SIZE, UpdateConfirmation};
 
@@ -17,7 +17,7 @@ pub struct SelfUpdateConfig {
     pub enabled: bool,
     /// Whose confirmation an installation needs.
     pub confirm: UpdateConfirmation,
-    /// Whether an installation may be started over MQTT.
+    /// Whether the installation of an update that is offered may be started over MQTT.
     pub mqtt_start: bool,
     /// Whether the default providers are asked once a day.
     pub check: bool,
@@ -37,6 +37,31 @@ impl Default for SelfUpdateConfig {
     }
 }
 
+/// Why `mqtt_start = true` starts nothing in this file, if that is so.
+fn idle_mqtt_start(document: &Spanned<DeTable<'_>>) -> Option<&'static str> {
+    if bool_at(document, &["self_update", "enabled"], false) != Some(true) {
+        return Some("the service takes no updates of itself (`self_update.enabled`)");
+    }
+    let confirm = str_at(document, &["self_update", "confirm"]);
+    if confirm.is_none_or(|confirm| confirm == UpdateConfirmation::Administrator.name()) {
+        return Some(
+            "with `self_update.confirm = \"administrator\"` an update is confirmed where it is \
+             offered, in the ecosystem, and no offer waits here to be installed. Set it to \
+             \"local\" to confirm updates at this service",
+        );
+    }
+    let on_a_broker = match document.get_ref().get("adapters").map(Spanned::get_ref) {
+        Some(DeValue::Table(adapters)) => adapters.values().any(|adapter| {
+            let DeValue::Table(adapter) = adapter.get_ref() else {
+                return false;
+            };
+            adapter.get("kind").and_then(|kind| kind.get_ref().as_str()) == Some("mqtt")
+        }),
+        _ => false,
+    };
+    (!on_a_broker).then_some("no adapter of the kind `mqtt` is configured")
+}
+
 /// Checks the `[self_update]` section. What it refuses is reported; the answer is what the
 /// section says, or the defaults without one.
 pub(super) fn resolve_self_update(
@@ -54,11 +79,12 @@ pub(super) fn resolve_self_update(
              compiled into this build: this build cannot take updates of itself",
         );
     }
-    if bool_at(document, &["self_update", "mqtt_start"], false) == Some(true) {
+    if bool_at(document, &["self_update", "mqtt_start"], false) == Some(true)
+        && let Some(why) = idle_mqtt_start(document)
+    {
         out.warning(
             &span_at(document, &["self_update", "mqtt_start"]),
-            "`self_update.mqtt_start` has no effect yet: this version does not start updates \
-             of itself over MQTT",
+            format!("`self_update.mqtt_start` has no effect: {why}"),
         );
     }
     file.and_then(|file| file.self_update.as_ref()).map_or_else(

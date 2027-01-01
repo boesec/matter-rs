@@ -74,6 +74,7 @@
 pub(crate) mod files;
 pub(crate) mod helper;
 pub(crate) mod image;
+pub(crate) mod outward;
 
 #[cfg(unix)]
 pub(crate) mod cli;
@@ -91,6 +92,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use matter_rs_adapter_api::{EndedServiceUpdate, ServiceUpdateHub, SoftwareVersion};
 use matter_rs_config::{SelfUpdateConfig, UpdateConfirmation};
 use matter_rs_engine::{
     AppliedUpdate, ApplyAnswer, BoxFuture, Error, Event, FabricInfo, FetchEnd, ProviderAnswer,
@@ -105,6 +107,7 @@ use tracing::{debug, info, warn};
 
 use self::files::{FabricIdentity, Pending, Spool};
 use self::helper::HelperStatus;
+use self::outward::{Counted, Download, Outward};
 pub(crate) use self::wire::{Refusal, RefusalKind, Request};
 use crate::update_turn::Turn;
 
@@ -197,6 +200,8 @@ pub(crate) struct Settings {
     pub(crate) helper_status: PathBuf,
     /// The times.
     pub(crate) times: Times,
+    /// What the adapters see of the updates.
+    pub(crate) hub: Option<Arc<ServiceUpdateHub>>,
 }
 
 impl Settings {
@@ -218,6 +223,7 @@ impl Settings {
             spool: Spool::in_state_dir(state_dir),
             helper_status: helper::status_path(),
             times: Times::default(),
+            hub: None,
         }
     }
 }
@@ -384,6 +390,7 @@ impl Plan {
         state_dir: &std::path::Path,
         node: Option<Arc<dyn Node>>,
         turn: Turn,
+        hub: Option<Arc<ServiceUpdateHub>>,
     ) -> SelfUpdates {
         // Whatever else is the case: a helper that watches this version is answered. It
         // goes back to the version before otherwise.
@@ -396,7 +403,10 @@ impl Plan {
             (Ok(()), Some(node), Some(arch)) => {
                 return SelfUpdates::start(
                     node,
-                    Settings::configured(config, state_dir, arch),
+                    Settings {
+                        hub,
+                        ..Settings::configured(config, state_dir, arch)
+                    },
                     turn,
                 );
             }
@@ -404,6 +414,9 @@ impl Plan {
             (Ok(()), None, _) => Off::NoRequestor,
             (Ok(()), Some(_), None) => Off::NoPackages,
         };
+        if let Some(hub) = hub {
+            hub.set(outward::off(&off, config));
+        }
         SelfUpdates::off(off, config)
     }
 }
@@ -665,6 +678,12 @@ struct Shown {
     /// Until when an offer is installed without being asked for: the time, and the same
     /// in seconds since 1970 for the interfaces.
     allowed_until: Option<(Instant, u64)>,
+    /// The offer that waits for a confirmation here, and how the last attempt ended, as the
+    /// adapters see them.
+    offered: Option<SoftwareVersion>,
+    last: Option<EndedServiceUpdate>,
+    /// How much of the image is here.
+    download: Option<Download>,
 }
 
 /// What every job of an update works with.
@@ -672,12 +691,12 @@ struct Context {
     node: Arc<dyn Node>,
     settings: Settings,
     turn: Turn,
-    shown: Mutex<Shown>,
+    shown: Arc<Mutex<Shown>>,
 }
 
 impl Context {
     fn shown(&self) -> MutexGuard<'_, Shown> {
-        self.shown.lock().unwrap_or_else(PoisonError::into_inner)
+        outward::lock(&self.shown)
     }
 
     fn stage(&self) -> Stage {
@@ -697,6 +716,12 @@ impl Context {
             let mut shown = self.shown();
             shown.stage = stage;
             shown.target = target.map(|offer| (offer.version, offer.version_text.clone()));
+            shown.download = None;
+        }
+        // What a stage at rest means for the offer and the last attempt is known only when
+        // the job that enters it has ended: the actor shows it then.
+        if !stage.is_resting() {
+            self.outward().show();
         }
         if let Err(error) = self
             .node
@@ -705,6 +730,19 @@ impl Context {
             .await
         {
             debug!(%error, state = stage.name(), "self-update: the state cannot be shown");
+        }
+    }
+
+    /// What the adapters are shown.
+    fn outward(&self) -> Outward {
+        Outward {
+            shown: Arc::clone(&self.shown),
+            hub: self.settings.hub.clone(),
+            confirm: self.settings.confirm,
+            installed: SoftwareVersion {
+                number: self.settings.running,
+                text: Some(self.settings.version_text.clone()),
+            },
         }
     }
 
@@ -940,7 +978,11 @@ impl Context {
         let fetched = self
             .node
             .side()
-            .fetch(offer.clone(), Box::new(sink), settings.max_image_size)
+            .fetch(
+                offer.clone(),
+                Box::new(Counted::new(sink, self.outward())),
+                settings.max_image_size,
+            )
             .await;
         let (reason, detail) = match fetched {
             Err(Error::NotRunning) => return Err(Stopped),
@@ -976,7 +1018,12 @@ impl Context {
         }
 
         // The service's own look at the file, on a thread that may block.
-        self.shown().stage = Stage::Checking;
+        {
+            let mut shown = self.shown();
+            shown.stage = Stage::Checking;
+            shown.download = None;
+        }
+        self.outward().show();
         let checked = {
             let part = spool.path(files::PART);
             let (offered, running, arch, trust) = (
@@ -1668,6 +1715,19 @@ impl Actor {
         }
     }
 
+    /// Shows the adapters what there is now.
+    fn show(&self) {
+        {
+            let mut shown = self.context.shown();
+            shown.offered = self.seen.as_ref().map(|seen| SoftwareVersion {
+                number: seen.offer.version,
+                text: seen.offer.version_text.clone(),
+            });
+            shown.last = self.last.as_ref().map(outward::ended);
+        }
+        self.context.outward().show();
+    }
+
     fn off_local(&self, what: &str) -> Result<(), Refusal> {
         if self.context.settings.confirm == UpdateConfirmation::Local {
             return Ok(());
@@ -1697,12 +1757,13 @@ impl Actor {
 
     fn status(&self) -> Value {
         let settings = &self.context.settings;
-        let (stage, target, allowed_until) = {
+        let (stage, target, allowed_until, download) = {
             let shown = self.context.shown();
             (
                 shown.stage,
                 shown.target.clone(),
                 shown.allowed_until.map(|(_, unix)| unix),
+                shown.download,
             )
         };
         let (helper, helper_error) = match helper::read(&settings.helper_status) {
@@ -1723,6 +1784,7 @@ impl Actor {
                 "version": version,
                 "version_string": text,
             })),
+            "download": download.map(Download::to_json),
             "providers": self.providers.iter().map(|provider| provider_json(*provider))
                 .collect::<Vec<_>>(),
             "offer": self.seen.as_ref().map(Seen::to_json),
@@ -1942,6 +2004,7 @@ impl Actor {
         loop {
             self.settle().await;
             self.ask_due();
+            self.show();
             let timer = self.next_timer();
             tokio::select! {
                 call = commands.recv() => {
@@ -2010,7 +2073,7 @@ enum Mode {
 }
 
 /// The updates of the service itself, for everything that asks about them: the command
-/// line, the management API.
+/// line, the management API, the adapters.
 pub(crate) struct SelfUpdates {
     mode: Mode,
 }
@@ -2037,11 +2100,14 @@ impl SelfUpdates {
                 node,
                 settings,
                 turn,
-                shown: Mutex::new(Shown {
+                shown: Arc::new(Mutex::new(Shown {
                     stage: Stage::Idle,
                     target: None,
                     allowed_until: None,
-                }),
+                    offered: None,
+                    last: None,
+                    download: None,
+                })),
             }),
             job: None,
             providers: Vec::new(),

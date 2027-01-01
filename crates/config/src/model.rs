@@ -145,12 +145,16 @@ pub struct SelfUpdateSection {
     /// agreed to, and an offer counts as the confirmation: the install button of an ecosystem
     /// is enough. `"local"`: nothing is installed unless it was allowed here, with
     /// `matter-rs self-update allow` (a window of some minutes) or `matter-rs self-update
-    /// install <version>` for an offer that was seen, or with the management API.
+    /// install <version>` for an offer that was seen, with the management API, or over MQTT
+    /// with `mqtt_start`.
     #[serde(default)]
     pub confirm: UpdateConfirmation,
-    /// Allow an installation to be started over MQTT. Off by default. It has no effect yet:
-    /// this version of matter-rs does not start updates of itself over MQTT, and the
-    /// validation says so.
+    /// Allow the installation of an update that is offered to be started over MQTT, with its
+    /// version on `<name>/set/update` of every MQTT adapter instance. Off by default: whoever
+    /// may write that topic on the broker can then start the update. It needs `confirm =
+    /// "local"`, as `matter-rs self-update install` does; without it, or without an MQTT
+    /// adapter, it has no effect and the validation says so. The state of an update is shown
+    /// on `<name>/status/update` whatever this says.
     #[serde(default)]
     pub mqtt_start: bool,
     /// Ask the default providers the ecosystems set once a day whether there is a newer

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use matter_rs_adapter_api::{ServiceUpdate, ServiceUpdateHub, SoftwareVersion};
 use matter_rs_config::{SelfUpdateConfig, UpdateConfirmation};
 use matter_rs_engine::testing::update::TestImage;
 use matter_rs_engine::testing::{FakeEngine, FakeProvider, FakeQuery};
@@ -26,6 +27,7 @@ use super::files::{self, FabricIdentity, Pending, Spool};
 use super::helper::{self, HelperStatus};
 use super::{
     Node, Off, Refusal, RefusalKind, Request, SelfUpdates, Settings, Times, answer_trial, decide,
+    outward,
 };
 use crate::update_turn::Turn;
 
@@ -308,6 +310,7 @@ impl Bench {
             spool: Spool::in_state_dir(scratch.path()),
             helper_status: scratch.path().join("status.json"),
             times: Times::default(),
+            hub: None,
         };
         let bench = Self {
             _scratch: scratch,
@@ -1394,6 +1397,168 @@ async fn an_image_larger_than_the_limit_is_not_downloaded() {
     assert_eq!(status["last"]["result"], "refused");
     assert!(!bench.spool().path(files::PART).exists());
     updates.stop().await;
+}
+
+// --- What the adapters see ----------------------------------------------------------------
+
+/// Waits, on the paused clock, until the adapters are shown what `wanted` says.
+async fn until_shown(
+    hub: &ServiceUpdateHub,
+    wanted: impl Fn(&ServiceUpdate) -> bool,
+) -> Arc<ServiceUpdate> {
+    for _ in 0..3600 {
+        if let Some(shown) = hub.current()
+            && wanted(&shown)
+        {
+            return shown;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("never shown; it is {:#?}", hub.current());
+}
+
+fn shown_version(text: &str) -> SoftwareVersion {
+    SoftwareVersion {
+        number: number(text),
+        text: Some(text.into()),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_adapters_follow_an_update_from_the_offer_to_its_end() {
+    let mut bench = Bench::new("adapters", UpdateConfirmation::Local).await;
+    let hub = ServiceUpdateHub::new(true);
+    bench.settings.hub = Some(Arc::clone(&hub));
+    bench.offer(NEXT);
+    let updates = Arc::new(bench.start());
+    outward::serve(&updates, &hub);
+
+    let shown = until_shown(&hub, |_| true).await;
+    assert_eq!(shown.off, None);
+    assert_eq!(shown.confirm, "local");
+    assert_eq!(shown.installed, shown_version(RUNS));
+    assert_eq!(
+        (&shown.offered, &shown.running, &shown.last),
+        (&None, &None, &None)
+    );
+    let shown = until_shown(&hub, |shown| shown.offered.is_some()).await;
+    // As the provider words it, which for the images of these tests is not the number's text.
+    let offered = shown.offered.clone().unwrap();
+    assert_eq!(offered.number, number(NEXT));
+    assert!(offered.text.is_some());
+
+    updates
+        .call(Request::Install {
+            version: number(NEXT).to_string(),
+        })
+        .await
+        .unwrap();
+    let shown = until_shown(&hub, |shown| shown.running.is_some()).await;
+    let running = shown.running.clone().unwrap();
+    assert_eq!(running.version.number, number(NEXT));
+    until_handed_over(&bench, &updates).await;
+    let shown = until_shown(&hub, |shown| {
+        shown
+            .running
+            .as_ref()
+            .is_some_and(|running| running.step == "applying")
+    })
+    .await;
+    assert_eq!(shown.running.as_ref().unwrap().percent, None);
+
+    bench.helper_takes(NEXT, "watching");
+    bench.helper_says(json!({
+        "last": { "result": "rolled back", "reason": "did not start",
+                  "detail": "see /var/log/matter-rs", "from": RUNS, "to": NEXT,
+                  "at": unix_now() + 1 },
+    }));
+    let shown = until_shown(&hub, |shown| shown.last.is_some()).await;
+    assert_eq!((&shown.offered, &shown.running), (&None, &None));
+    let last = shown.last.as_ref().unwrap();
+    assert_eq!(last.version, Some(shown_version(NEXT)));
+    assert_eq!(
+        (&*last.end, last.reason.as_deref()),
+        ("rolled-back", Some("did not start"))
+    );
+    // Nothing of the provider, the token or the words of the helper.
+    let all = format!("{shown:?}");
+    for secret in ["/var/log", "fabric", "token", "bdx"] {
+        assert!(!all.contains(secret), "{secret} in {all}");
+    }
+    updates.stop().await;
+}
+
+/// What an adapter asks for goes the way of the command line, with its refusals.
+#[tokio::test(start_paused = true)]
+async fn an_adapter_installs_what_is_offered_and_is_refused_like_the_command_line() {
+    use matter_rs_adapter_api::{AdapterId, ServiceUpdateHost as _};
+
+    let requester = AdapterId::new("mqtt", "home");
+    let bench = Bench::new("adapter-install", UpdateConfirmation::Local).await;
+    bench.offer(NEXT);
+    let updates = Arc::new(bench.start());
+    until_state(&updates, "waiting-for-consent").await;
+    let installs = outward::Installs::of(&updates);
+    for wrong in [number(LATER), number(RUNS), 0, u32::MAX] {
+        let refused = installs.install(&requester, wrong).await.unwrap_err();
+        assert!(refused.reason.contains("is offered"), "{refused}");
+    }
+    assert!(!bench.handed_over());
+    installs.install(&requester, number(NEXT)).await.unwrap();
+    until_handed_over(&bench, &updates).await;
+    let refused = installs
+        .install(&requester, number(NEXT))
+        .await
+        .unwrap_err();
+    assert!(refused.reason.contains("under way"), "{refused}");
+    updates.stop().await;
+    let refused = installs
+        .install(&requester, number(NEXT))
+        .await
+        .unwrap_err();
+    assert!(refused.reason.contains("stopping"), "{refused}");
+    drop(updates);
+    let refused = installs
+        .install(&requester, number(NEXT))
+        .await
+        .unwrap_err();
+    assert!(refused.reason.contains("stopping"), "{refused}");
+
+    // Where the ecosystem confirms there is nothing to start here.
+    let bench = Bench::new("adapter-administrator", UpdateConfirmation::Administrator).await;
+    let updates = Arc::new(bench.start());
+    let refused = outward::Installs::of(&updates)
+        .install(&requester, number(NEXT))
+        .await
+        .unwrap_err();
+    assert!(refused.reason.contains("administrator"), "{refused}");
+    updates.stop().await;
+}
+
+/// The size of the image is in its first bytes, which may come in pieces.
+#[tokio::test]
+async fn the_progress_of_a_download_is_shown_in_whole_percent() {
+    let bench = Bench::new("progress", UpdateConfirmation::Administrator).await;
+    let image = bench.image(NEXT);
+    let hub = ServiceUpdateHub::new(false);
+    let mut sink = outward::Counted::new(
+        Vec::new(),
+        outward::Outward::downloading(&hub, number(NEXT), NEXT),
+    );
+    assert_eq!(hub.current(), None);
+    let (start, rest) = image.split_at(7);
+    sink.write(start).await.unwrap();
+    assert_eq!(hub.current(), None, "the size is not known yet");
+    let mut seen = Vec::new();
+    for piece in rest.chunks(rest.len().div_ceil(10)) {
+        sink.write(piece).await.unwrap();
+        let shown = hub.current().unwrap();
+        let running = shown.running.as_ref().unwrap();
+        assert_eq!(running.step, "downloading");
+        seen.push(running.percent.unwrap());
+    }
+    assert!(seen.is_sorted() && seen.len() == 10, "{seen:?}");
+    assert!(seen[0] < 20 && seen[9] == 100, "{seen:?}");
 }
 
 // --- The helper's answer ------------------------------------------------------------------
