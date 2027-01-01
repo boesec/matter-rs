@@ -377,6 +377,17 @@ pub struct ControllerFailure {
     pub details: serde_json::Map<String, serde_json::Value>,
 }
 
+/// A request about the updates of the service itself that was refused: a stable code and a
+/// sentence for people. Nothing in it may hold a token of an update.
+#[cfg(feature = "self-update")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfUpdateFailure {
+    /// The stable name of the refusal, such as `update_in_progress`.
+    pub code: String,
+    /// What went wrong, for people.
+    pub message: String,
+}
+
 /// The controller in the status of the service.
 #[cfg(feature = "controller")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -535,6 +546,33 @@ pub trait ManagementSource: Send + Sync + 'static {
                      configuration and restart it to run the controller",
                 ),
                 details: serde_json::Map::new(),
+            })
+        })
+    }
+
+    /// Asks the service about the updates of itself: the operation `op` with `arguments`,
+    /// the members of a JSON object. The operations are those of `matter-rs self-update`:
+    /// `status`, `check`, `allow` (`minutes`, optional), `install` (`version`, a text) and
+    /// `cancel`. The API calls all of them for clients that presented the token only. No
+    /// answer holds the token of an update.
+    ///
+    /// The default is a service that takes no updates of itself.
+    ///
+    /// # Errors
+    ///
+    /// The refusal of the operation; `self_update_off` from a service whose node takes no
+    /// updates.
+    #[cfg(feature = "self-update")]
+    fn self_update(
+        &self,
+        op: &'static str,
+        arguments: serde_json::Map<String, serde_json::Value>,
+    ) -> BoxFuture<'_, Result<serde_json::Value, SelfUpdateFailure>> {
+        let _ = (op, arguments);
+        Box::pin(async {
+            Err(SelfUpdateFailure {
+                code: String::from("self_update_off"),
+                message: String::from("this service takes no updates of itself"),
             })
         })
     }

@@ -48,6 +48,8 @@ pub use router::{API_PREFIX, Access, MAX_BODY_BYTES, Route, router, routes};
 pub use server::Server;
 #[cfg(feature = "site")]
 pub use site::{CONTENT_SECURITY_POLICY, Site, SiteFile};
+#[cfg(feature = "self-update")]
+pub use source::SelfUpdateFailure;
 pub use source::{
     AdapterStatus, BluetoothPairing, Device, DevicePart, FabricConfirmation, FabricRefusal,
     FabricRefusalKind, ManagementSource, NodeFabric, Pairing, PairingCode, ReloadFailure,

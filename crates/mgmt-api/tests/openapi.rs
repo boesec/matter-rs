@@ -30,6 +30,9 @@ fn served_by_this_build(path: &str) -> bool {
     if path.starts_with("/api/v1/controller/groups") {
         return cfg!(feature = "groups");
     }
+    if path.starts_with("/api/v1/self-update") {
+        return cfg!(feature = "self-update");
+    }
     cfg!(feature = "controller") || !path.starts_with("/api/v1/controller")
 }
 

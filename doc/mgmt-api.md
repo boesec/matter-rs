@@ -734,6 +734,36 @@ of them always need the token.
 - **`GET /controller`** has `thread.radio` in a build with the feature: the radio as above,
   or `{"configured": false}`.
 
+## Updates of the service itself
+
+A build with the Cargo feature `self-update` serves what `matter-rs self-update` does on the
+command line under `/self-update`, carried out by the same code. The
+[configuration reference](config.md) describes the `[self_update]` section. A build without the
+feature has no such routes (`404`). **Every one of them needs the token**, the state included.
+
+| Method and path | Answer |
+|---|---|
+| `GET /self-update` | `enabled`; when it is `false`, the `reason` (`not-configured`, `helper-not-installed`, `helper-status-unreadable`, `helper-not-enabled`, `helper-not-ready`, `no-packages`, `no-requestor`) and a `message`. Else `confirm`, `check`, the `installed` version, the `state` (`idle`, `querying`, `delayed-on-query`, `waiting-for-consent`, `downloading`, `checking`, `delayed-on-apply`, `applying`, `rolling-back`), the `target` of an update under way, the `providers` the ecosystems named, the `offer` that waits for a confirmation, `allowed_until`, how the `last` attempt ended, and what the update `helper` says about itself |
+| `POST /self-update/check` | No body. Asks the providers now; `asking` is how many |
+| `POST /self-update/allow` | Body (optional): `{"minutes": 15}` (1 to 1440). Opens the window in which an offered update is installed without a further confirmation; `allowed_until` and `minutes` |
+| `POST /self-update/install` | Body: `{"version": "1.2.3"}`, the `version_string` or the `version` number of the offer as the state showed it. Confirms that offer; `installing` repeats it |
+| `POST /self-update/cancel` | No body. Ends what is under way, drops the offer that waits, closes the window; `cancelled` is the state that was ended or `null`, and `window_closed` |
+
+`allow` and `install` are for `self_update.confirm = "local"`; with `"administrator"` an update
+is confirmed in the ecosystem that offers it and both answer `409 confirmation_not_local`. An
+`install` asks the provider again before anything is fetched: when it offers another version
+by then, nothing is installed, the new offer is the one the state shows, and `last` says
+`offer changed`.
+
+Refusals: `400 invalid_request` (a body that is none of the above, or one where none is taken),
+`404 unknown_offer`, `409 self_update_off` (the node takes no updates; the state says why),
+`409 update_in_progress`, `409 no_provider` (no ecosystem has named one), `409 too_late` (the
+update helper has taken the image: it cannot be taken back), `503 self_update_unavailable`
+(the service is stopping).
+
+No answer holds the token a provider gave with its offer, the address of an image, or the
+nonce of the update helper.
+
 ## Changes
 
 What a request that was valid before now gets another answer for. New members of requests and

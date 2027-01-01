@@ -42,6 +42,8 @@ mod devices_file;
 mod fabrics;
 #[cfg(feature = "ble-proxy")]
 mod radio;
+#[cfg(feature = "self-update")]
+mod self_update;
 mod window;
 
 /// The path prefix of every route.
@@ -418,6 +420,41 @@ fn table() -> Vec<Entry> {
             Method::POST,
             Access::Token,
             post(controller::thread_radio::leave),
+        ),
+    ]);
+    // The updates of the service itself. The state names the providers of the ecosystems,
+    // and the rest confirms, starts or ends an installation: all of it needs the token.
+    #[cfg(feature = "self-update")]
+    table.extend([
+        entry(
+            "/self-update",
+            Method::GET,
+            Access::Token,
+            get(self_update::state),
+        ),
+        entry(
+            "/self-update/check",
+            Method::POST,
+            Access::Token,
+            post(self_update::check),
+        ),
+        entry(
+            "/self-update/allow",
+            Method::POST,
+            Access::Token,
+            post(self_update::allow),
+        ),
+        entry(
+            "/self-update/install",
+            Method::POST,
+            Access::Token,
+            post(self_update::install),
+        ),
+        entry(
+            "/self-update/cancel",
+            Method::POST,
+            Access::Token,
+            post(self_update::cancel),
         ),
     ]);
     // The way in for machines that lend their Bluetooth radio is opened and closed by
@@ -1259,6 +1296,7 @@ mod tests {
             } + if cfg!(feature = "thread") { 6 } else { 0 }
                 + if cfg!(feature = "thread-radio") { 5 } else { 0 }
                 + if cfg!(feature = "groups") { 8 } else { 0 }
+                + if cfg!(feature = "self-update") { 5 } else { 0 }
         );
         for route in &routes {
             assert!(route.path.starts_with(API_PREFIX), "{route:?}");
@@ -1275,8 +1313,10 @@ mod tests {
         let needs_token: Vec<String> = routes()
             .into_iter()
             .filter(|route| route.access == Access::Token)
-            // The controller's routes have their own test of this.
+            // The controller's routes have their own test of this, and so have those of
+            // the service's updates of itself.
             .filter(|route| !route.path.starts_with("/api/v1/controller"))
+            .filter(|route| !route.path.starts_with("/api/v1/self-update"))
             .map(|route| format!("{} {}", route.method, route.path))
             .collect();
         assert_eq!(

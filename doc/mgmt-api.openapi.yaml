@@ -3056,6 +3056,250 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/self-update:
+    get:
+      operationId: getSelfUpdate
+      summary: What the service does about updates of itself over Matter.
+      description: |
+        Only in a build with the Cargo feature `self-update`. The answer of a service whose node
+        takes no updates has `enabled: false` with the `reason` and a `message`; it is still a
+        200. No answer holds the token of an update or the address of an image. Always needs
+        the token.
+      responses:
+        "200":
+          description: The state of the updates.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SelfUpdate"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          description: "`self_update_unavailable`: the service is stopping."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/self-update/check:
+    post:
+      operationId: checkSelfUpdate
+      summary: Asks the update providers the ecosystems named, now.
+      description: |
+        The answer comes at once; what the providers said is in the state afterwards. Takes no
+        body. Always needs the token.
+      responses:
+        "200":
+          description: How many providers are being asked.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [asking]
+                properties:
+                  asking:
+                    type: integer
+        "400":
+          description: "`invalid_request`: the request has a body."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: "`self_update_off`: the node of this service takes no updates of matter-rs; `GET /api/v1/self-update` says why. `update_in_progress`: an update is under way. `no_provider`: no ecosystem has named a provider."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: "`self_update_unavailable`: the service is stopping."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/self-update/allow:
+    post:
+      operationId: allowSelfUpdate
+      summary: Opens the window in which an offered update is installed without a further confirmation.
+      description: |
+        Only with `self_update.confirm = "local"`. The window closes when its time is over,
+        with the first installation it lets through, and with a cancel. Providers that may have
+        an offer are asked at once. Always needs the token.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                minutes:
+                  type: integer
+                  minimum: 1
+                  maximum: 1440
+                  description: How long the window is open; 15 minutes without it.
+      responses:
+        "200":
+          description: The window is open.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [allowed_until, minutes]
+                properties:
+                  allowed_until:
+                    type: integer
+                    description: When the window closes, in seconds since 1970.
+                  minutes:
+                    type: integer
+        "400":
+          description: "`invalid_request`: the body is no such object, or `minutes` is out of range."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: "`self_update_off`: the node of this service takes no updates of matter-rs; `GET /api/v1/self-update` says why. `confirmation_not_local`: updates are confirmed in the ecosystem that offers them (`self_update.confirm = \"administrator\"`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: "`body_too_large`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: "`self_update_unavailable`: the service is stopping."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/self-update/install:
+    post:
+      operationId: installSelfUpdate
+      summary: Confirms the offer the state shows, so that it is installed.
+      description: |
+        Only with `self_update.confirm = "local"`. `version` repeats the version of the offer
+        as the state showed it. The provider is asked again before anything is fetched: when
+        it offers another version by then, nothing is installed, the new offer is the one the
+        state shows, and `last` says `offer changed`. The answer comes at once; the state shows
+        how far the update is. Always needs the token.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              additionalProperties: false
+              properties:
+                version:
+                  description: The `version_string` or the `version` of the offer.
+                  oneOf:
+                    - type: string
+                      minLength: 1
+                      maxLength: 64
+                    - type: integer
+                      minimum: 0
+      responses:
+        "200":
+          description: The update was begun.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [installing]
+                properties:
+                  installing:
+                    $ref: "#/components/schemas/SelfUpdateOffer"
+        "400":
+          description: "`invalid_request`: the body is no such object."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "`unknown_offer`: no update with this version is offered, or the fabric of its provider is gone."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "409":
+          description: "`self_update_off`: the node of this service takes no updates of matter-rs; `GET /api/v1/self-update` says why. `update_in_progress`: an update is under way. `confirmation_not_local`: updates are confirmed in the ecosystem that offers them."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: "`body_too_large`."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: "`self_update_unavailable`: the service is stopping."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/self-update/cancel:
+    post:
+      operationId: cancelSelfUpdate
+      summary: Ends the update that is under way, drops the offer that waits, and closes the window.
+      description: |
+        Works in every state but one: an image the update helper has taken cannot be taken
+        back (`409 too_late`). Takes no body. Always needs the token.
+      responses:
+        "200":
+          description: What was ended.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cancelled, window_closed]
+                properties:
+                  cancelled:
+                    type: [string, "null"]
+                    description: The state the update was in, or `null` when nothing was under way.
+                  window_closed:
+                    type: boolean
+        "400":
+          description: "`invalid_request`: the request has a body."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: "`self_update_off`: the node of this service takes no updates of matter-rs; `GET /api/v1/self-update` says why. `too_late`: the update helper has the image and installs it."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: "`self_update_unavailable`: the service is stopping."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 components:
   securitySchemes:
     bearerToken:
@@ -3274,6 +3518,121 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   schemas:
+    SelfUpdateOffer:
+      type: object
+      description: An update a provider offers. Never its token or the address of its image.
+      required: [version, provider]
+      properties:
+        version:
+          type: integer
+          description: The software version, the number Matter compares.
+        version_string:
+          type: [string, "null"]
+          description: The version as the provider names it.
+        provider:
+          $ref: "#/components/schemas/SelfUpdateProvider"
+        seen:
+          type: integer
+          description: When the offer came, in seconds since 1970.
+    SelfUpdateProvider:
+      type: object
+      required: [fabric_index, node, endpoint]
+      properties:
+        fabric_index:
+          type: integer
+          description: The fabric of the provider, as `GET /api/v1/pairing/fabrics` numbers it.
+        node:
+          type: integer
+        endpoint:
+          type: integer
+    SelfUpdate:
+      type: object
+      required: [enabled, confirm, installed]
+      properties:
+        enabled:
+          type: boolean
+          description: |
+            Whether the node takes updates of matter-rs: `[self_update] enabled` and a
+            switched-on update helper that can install here.
+        reason:
+          type: string
+          description: Why not, when `enabled` is `false`.
+          enum: [not-configured, helper-not-installed, helper-status-unreadable,
+                 helper-not-enabled, helper-not-ready, no-packages, no-requestor]
+        message:
+          type: string
+          description: The same for people.
+        confirm:
+          type: string
+          enum: [administrator, local]
+        check:
+          type: boolean
+          description: Whether the providers are asked once a day.
+        installed:
+          type: object
+          required: [version, version_string]
+          properties:
+            version:
+              type: integer
+            version_string:
+              type: string
+        state:
+          type: string
+          enum: [idle, querying, delayed-on-query, waiting-for-consent, downloading, checking,
+                 delayed-on-apply, applying, rolling-back]
+        target:
+          description: The version an update that is under way installs.
+          oneOf:
+            - type: "null"
+            - type: object
+              properties:
+                version:
+                  type: integer
+                version_string:
+                  type: [string, "null"]
+        providers:
+          type: array
+          description: The default providers the ecosystems named.
+          items:
+            $ref: "#/components/schemas/SelfUpdateProvider"
+        offer:
+          description: The offer that waits for its confirmation here.
+          oneOf:
+            - type: "null"
+            - $ref: "#/components/schemas/SelfUpdateOffer"
+        allowed_until:
+          type: [integer, "null"]
+          description: Until when an offer is installed without a further confirmation.
+        last:
+          description: How the last attempt ended, since the service started.
+          oneOf:
+            - type: "null"
+            - type: object
+              properties:
+                result:
+                  type: string
+                  description: |
+                    `installed`, `rolled back`, `refused`, `failed`, `discarded`,
+                    `not confirmed` or `cancelled`.
+                reason:
+                  type: [string, "null"]
+                detail:
+                  type: [string, "null"]
+                version:
+                  type: [integer, "null"]
+                version_string:
+                  type: [string, "null"]
+                at:
+                  type: integer
+        helper:
+          description: What the update helper of the package says about itself, when it can be read.
+          oneOf:
+            - type: "null"
+            - type: object
+              additionalProperties: true
+        helper_error:
+          type: [string, "null"]
+          description: Why the status of the update helper cannot be shown.
     Error:
       type: object
       required: [error, message]
