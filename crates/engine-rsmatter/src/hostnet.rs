@@ -81,7 +81,7 @@ impl HostNetwork {
     }
 
     /// Looks, and says so when the answer is another one.
-    fn look(&self) {
+    pub(crate) fn look(&self) {
         let online = (self.judge)();
         if self.online.replace(online) != online {
             if online {

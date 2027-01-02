@@ -46,6 +46,12 @@
 //! permanent when the join returns. When the join fails after all, what was committed before
 //! counts again.
 //!
+//! **A join that failed leaves the commissioner its Bluetooth link.** When that link is lost,
+//! before the failure or after it, nobody can complete the commissioning, and rs-matter ends
+//! its fail-safe at once ([`HostNetCtl::may_have_network`]). It does not when the host had a
+//! network of its own, when the trial could not be taken back or when that is not known, and
+//! when rs-matter stopped waiting for the join: the host may be reachable then.
+//!
 //! **What the node is changes when the work is done.** While a command for the backend is
 //! posted and not carried out, the node stays what it is: a host that is being taken off a
 //! trial has a network for a moment longer, and would make a node on Ethernet of it for
@@ -69,7 +75,7 @@ use std::collections::VecDeque;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use embassy_time::{Duration, Timer};
+use embassy_time::{Duration, Instant, Timer};
 use matter_rs_engine::{
     HostWifi, HostWifiSetup, HostWifiState, Secret, WifiBand, WifiCredentials, WifiFault,
     WifiLimits, WifiNetwork,
@@ -111,6 +117,9 @@ const COMMIT_AGAIN: Duration = Duration::from_secs(15);
 
 /// How often somebody who waits for the backend looks whether it is free.
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+/// How long the address of a network that is taken back may take to go.
+const ADDRESS_GOES: Duration = Duration::from_secs(2);
 
 /// What the fail-safe context changed and nobody committed yet.
 enum Staged {
@@ -178,6 +187,9 @@ struct Inner {
     fault: Option<WifiFault>,
     /// The answer of the attempt of the `ConnectNetwork` that is being handled.
     answered: Option<Result<(), WifiFault>>,
+    /// Whether the join of the `ConnectNetwork` that is being handled failed and left the host
+    /// without a network, for certain.
+    stranded: bool,
     /// What the last `ConnectNetwork` came to, and for which network.
     last: Option<(NetworkCommissioningStatusEnum, Vec<u8>)>,
     /// Whether the node's storage has a record of the networks.
@@ -260,6 +272,7 @@ impl WifiSetup {
                 joins: 0,
                 fault: None,
                 answered: None,
+                stranded: false,
                 last: None,
                 recorded: false,
                 owed: None,
@@ -543,6 +556,40 @@ impl WifiSetup {
         backend.scan(ssid).await
     }
 
+    /// Whether a host that had no network before a join has none after the join failed for the
+    /// reason `fault`, and will not get onto the one it was to join.
+    ///
+    /// A backend takes the trial back before it says that a join failed. When it could not,
+    /// because the network service is gone or refuses it, the host may still get onto the
+    /// network: that is no for an answer, and so is a backend that cannot tell.
+    async fn is_stranded(
+        backend: &Arc<dyn HostWifi>,
+        host: &HostNetwork,
+        fault: WifiFault,
+    ) -> bool {
+        if fault == WifiFault::ServiceUnreachable {
+            return false;
+        }
+        if backend
+            .joined()
+            .await
+            .map_or(true, |on| on.is_some_and(|on| on.trial))
+        {
+            return false;
+        }
+        let end = Instant::now() + ADDRESS_GOES;
+        loop {
+            host.look();
+            if !host.online() {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            Timer::after(LOOK_AGAIN).await;
+        }
+    }
+
     /// Joins the network that is staged, for the `ConnectNetwork` command.
     async fn connect(&self, host: &HostNetwork) -> Result<(), WifiFault> {
         let Some(backend) = &self.backend else {
@@ -585,16 +632,25 @@ impl WifiSetup {
             let inner = self.inner.borrow();
             inner.owed.map(|_| inner.fault.unwrap_or(WifiFault::Failed))
         };
-        let joined = if let Some(fault) = owed {
-            Err(fault)
+        let (joined, stranded) = if let Some(fault) = owed {
+            (Err(fault), false)
         } else {
             let _turn = self.turn(true).await;
+            // The trial before this one goes with it; any other network is the host's own.
+            host.look();
+            let had_network = host.online() && !self.inner.borrow().trial;
             log::info!("joining the Wi-Fi a commissioner gave the host, on trial");
-            backend.connect(credentials).await
+            let joined = backend.connect(credentials).await;
+            let stranded = match joined {
+                Err(fault) if !had_network => Self::is_stranded(backend, host, fault).await,
+                _ => false,
+            };
+            (joined, stranded)
         };
         let completed = attempt.end(joined.is_ok());
         let mut inner = self.inner.borrow_mut();
         inner.answered = Some(joined);
+        inner.stranded = stranded;
         match joined {
             Ok(()) => {
                 log::info!("the host joined the Wi-Fi");
@@ -754,6 +810,7 @@ impl Networks for HostNetworks<'_> {
         }
         // A `ConnectNetwork` begins: its attempt is yet to be made.
         inner.answered = None;
+        inner.stranded = false;
         f(&WirelessCreds::Wifi {
             ssid: PLACEHOLDER,
             pass: &[],
@@ -1018,6 +1075,10 @@ impl NetCtl for HostNetCtl<'_> {
             return Err(NetCtlError::Other(ErrorCode::InvalidAction.into()));
         }
         self.setup.connect(self.host).await.map_err(error_of)
+    }
+
+    fn may_have_network(&self) -> bool {
+        !self.setup.inner.borrow().stranded
     }
 }
 
@@ -1594,16 +1655,50 @@ mod tests {
         assert!(setup.is_on_wifi());
     }
 
+    /// A failed join leaves the host without a network for certain, or it may have one: its own
+    /// from before or from a cable, or the one it was to join where nobody can say that the
+    /// trial is gone.
+    #[test]
+    fn a_failed_join_says_whether_the_host_may_have_a_network() {
+        type Case = (&'static str, bool, fn(&FakeHost));
+        let wrong = wifi(HOME, b"unit-home-wrong");
+        let cases: [Case; 5] = [
+            ("refused", false, |_| {}),
+            ("out of range", false, |host| host.take_off_air(HOME)),
+            ("no address", false, |host| host.give_no_address(HOME)),
+            ("a cable", true, |host| host.set_wired(true)),
+            ("the service is gone", true, |host| {
+                host.set_fault(Some(WifiFault::ServiceUnreachable));
+            }),
+        ];
+        for (what, may, meanwhile) in cases {
+            let host = FakeHost::new();
+            host.put_on_air(HOME, Some(PASSWORD), -40);
+            let (network, setup) = bench(&host);
+            setup.networks().reset().unwrap();
+            work(&setup);
+            setup.settle(&network);
+            while_joining(&host, &network, &setup, &wrong, || meanwhile(&host)).unwrap_err();
+            let controller = setup.controller(&network);
+            assert_eq!(controller.may_have_network(), may, "{what}");
+
+            // The next join is another one.
+            setup.networks().creds(HOME, &mut |_| {}).unwrap();
+            assert!(controller.may_have_network(), "{what}");
+        }
+    }
+
     /// Runs `meanwhile` while the host is joining `HOME`, and then lets the join come to its
     /// end.
     fn while_joining(
         host: &FakeHost,
         network: &HostNetwork,
         setup: &WifiSetup,
+        given: &WirelessCreds<'_>,
         meanwhile: impl FnOnce(),
     ) -> Result<(), rs_matter::dm::clusters::net_comm::NetCtlError> {
         let mut networks = setup.networks();
-        networks.add_or_update(&wifi(HOME, PASSWORD)).unwrap();
+        networks.add_or_update(given).unwrap();
         networks.creds(HOME, &mut |_| {}).unwrap();
         host.hold_joins(true);
         let controller = setup.controller(network);
@@ -1632,7 +1727,7 @@ mod tests {
         work(&setup);
         setup.settle(&network);
 
-        while_joining(&host, &network, &setup, || {
+        while_joining(&host, &network, &setup, &wifi(HOME, PASSWORD), || {
             setup.networks().set_managed(true).unwrap();
             assert_eq!(listed(&setup), [HOME.to_vec()]);
             assert_eq!(setup.state(&network).setup, HostWifiSetup::Joined);
@@ -1656,7 +1751,7 @@ mod tests {
         work(&setup);
         setup.settle(&network);
 
-        while_joining(&host, &network, &setup, || {
+        while_joining(&host, &network, &setup, &wifi(HOME, PASSWORD), || {
             setup.networks().set_managed(true).unwrap();
             setup.networks().reset().unwrap();
         })

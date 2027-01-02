@@ -45,8 +45,9 @@
 //! ended, rs-matter is told (`Matter::link_lost`): its secure sessions are removed, and the
 //! fail-safe it armed over them expires there and then, so that the next commissioner is not
 //! refused until the time of the first has run out. A commissioner that has installed its
-//! certificate may have closed Bluetooth on purpose, to go on over the network: once the host
-//! has a network or was told to join one, its fail-safe stays and runs its time.
+//! certificate may have closed Bluetooth on purpose, to go on over the network: while the host
+//! has a network or is joining one, its fail-safe stays and runs its time. When the host does
+//! not get onto that network, the fail-safe ends with the failure.
 //!
 //! **A link the system ends is named.** The Bluetooth service of Linux reads the services of
 //! whoever connects, and that ends the connection of an iPhone or iPad within about a second.
