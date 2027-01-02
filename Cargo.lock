@@ -2363,7 +2363,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "matter-rs"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-adapter-api"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "critical-section",
  "log",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-adapter-mqtt"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "log",
  "matter-rs-adapter-api",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-adapter-process"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "log",
  "matter-rs-adapter-api",
@@ -2458,7 +2458,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-ble-proxy"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -2472,7 +2472,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-bridge"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "critical-section",
  "matter-rs-engine",
@@ -2482,7 +2482,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-config"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
@@ -2502,7 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-controller"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "log",
  "matter-rs-engine",
@@ -2512,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-engine"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "proptest",
  "sha2 0.11.1",
@@ -2521,7 +2521,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-engine-rsmatter"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "async-io",
  "cap",
@@ -2545,7 +2545,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-mgmt-api"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum 0.8.9",
  "futures-util",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-paa"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "base64 0.22.1",
  "log",
@@ -2581,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-thread-radio"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "matter-rs-engine",
  "serde",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-ui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum 0.8.9",
  "log",
@@ -2609,7 +2609,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-ui-app"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "leptos",
  "matter-rs-ui-core",
@@ -2621,7 +2621,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-ui-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "qrcodegen",
  "serde",
@@ -2631,7 +2631,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-update-image"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "getrandom 0.4.3",
  "p256",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-updater"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "matter-rs-update-image",
  "rustix",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "matter-rs-xtask"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "matter-rs-engine",

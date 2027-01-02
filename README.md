@@ -2,7 +2,7 @@
 
 A Matter bridge and controller written in Rust.
 
-> **Status: 0.5.0, the first release.** The bridge and the controller are usable and run daily in
+> **Status: 0.5.1.** The bridge and the controller are usable and run daily in
 > a home with Alexa, Google Home, Apple Home and Home Assistant
 > ([what was seen with each](doc/controllers.md)). Until 1.0 the interfaces, including the config
 > schema and the MQTT contract, may still change between releases. matter-rs is not certified: an
