@@ -46,7 +46,7 @@ use rs_matter::sc::pase::CommWindowState;
 use rs_matter::tlv::{FromTLV as _, OctetStr, TLVElement};
 use rs_matter::transport::MatterBuffers;
 use rs_matter::transport::exchange::Exchange;
-use rs_matter::transport::network::NoNetwork;
+use rs_matter::transport::network::{BtAddr, NoNetwork};
 use rs_matter::transport::session::{NocCatIds, ReservedSession, SessionMode};
 use rs_matter::utils::futures::{Coalesce as _, Either, select, select3};
 
@@ -516,6 +516,43 @@ fn an_unfinished_commissioning_does_not_touch_the_window() {
                 Ok(())
             });
         }
+    }
+}
+
+/// A commissioner on the network, with the passcode or as the administrator of a fabric, adds a
+/// fabric while the Bluetooth link of another one ends. That is no business of its fail-safe:
+/// it stays, on a host without a network for all the node knows, and the commissioning is
+/// completed.
+#[test]
+fn a_bluetooth_link_that_ends_leaves_a_commissioning_over_the_network() {
+    for with_passcode in [true, false] {
+        with_node(&with_fabrics(1), async |link| {
+            let session = if with_passcode {
+                link.passcode_session()
+            } else {
+                link.operational_session(1, 1)
+            };
+            let lose = async || {
+                link.node.link_lost(BtAddr([6, 0, 0, 0, 0, 1]), false);
+                Timer::after_millis(100).await;
+                assert!(link.node.with_state(|state| state.failsafe.is_armed()));
+            };
+            link.arm(session, 60).await?;
+            lose().await;
+            let answer = link.add_fabric(session, 2).await?;
+            assert_eq!(answer.noc, NodeOperationalCertStatusEnum::OK);
+            lose().await;
+            let session = link.operational_session(2, 2);
+            let handle = link
+                .exchange(session)?
+                .general_commissioning()
+                .commissioning_complete(ROOT_ENDPOINT_ID)
+                .await?;
+            assert_eq!(handle.response()?.error_code()?, CommissioningErrorEnum::OK);
+            handle.complete().await?;
+            assert_eq!(link.table(session).await?, (FABRICS, 2));
+            Ok(())
+        });
     }
 }
 

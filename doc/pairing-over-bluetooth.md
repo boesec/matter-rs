@@ -99,10 +99,15 @@ What happens on a machine with NetworkManager (for `wpa_supplicant` see
   and NetworkManager joins the network by itself from then on, after a reboot too.
 - When the commissioning does not complete (wrong password, the app is closed, the time runs
   out), the connection is taken back and the machine is without a network again, as before.
-  It advertises again and can be paired once more. A commissioner that went away without
-  a word leaves its attempt on the node until the time the attempt was given has run out,
-  about two minutes: an app that tries again earlier is told that the node is busy. Wait
-  until `fabric_count` of the node is back at what it was, or two minutes, and try again.
+  It advertises again and can be paired once more.
+- When the commissioner goes away without a word (the app is closed, the phone is out of
+  range) and its Bluetooth connection ends before it told the machine to join the Wi-Fi, its
+  attempt is taken back at once: try again right away. Once the machine was told to join, a
+  commissioner may end the Bluetooth connection on purpose and go on over the Wi-Fi, so the
+  attempt stays until the time it was given has run out, about two minutes, also when the
+  joining failed: an app that does not end its attempt itself is told that the node is busy
+  when it tries again earlier. Wait until `fabric_count` of the node is back at what it was, or
+  two minutes, and try again.
 - The password goes to NetworkManager and is kept nowhere else: not in the state directory
   of the service, not in its configuration, never in a log.
 - No other connection of the machine is changed or removed, at any time.

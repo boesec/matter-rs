@@ -41,6 +41,13 @@
 //! (`controller::bluetooth`), a message for the commissioner is queued here and handed to
 //! BTP by this job, so that the node's transport is done with it at once.
 //!
+//! **An attempt ends with its link.** When the link of a commissioner is over, however it
+//! ended, rs-matter is told (`Matter::link_lost`): its secure sessions are removed, and the
+//! fail-safe it armed over them expires there and then, so that the next commissioner is not
+//! refused until the time of the first has run out. A commissioner that has installed its
+//! certificate may have closed Bluetooth on purpose, to go on over the network: once the host
+//! has a network or was told to join one, its fail-safe stays and runs its time.
+//!
 //! **A link the system ends is named.** The Bluetooth service of Linux reads the services of
 //! whoever connects, and that ends the connection of an iPhone or iPad within about a second.
 //! Nothing this process may do keeps it from that, so the job says what happened and where the
@@ -284,9 +291,12 @@ impl Advertiser {
     }
 
     /// Forgets the commissioner that was served: what was queued for it is dropped and the
-    /// transport protocol begins anew with the next one.
-    fn forget_peer(&self) {
-        self.peer.set(None);
+    /// transport protocol begins anew with the next one. The node learns that its link is
+    /// gone, and ends an attempt that cannot go on without it.
+    fn forget_peer(&self, matter: &Matter<'_>) {
+        if let Some(address) = self.peer.take() {
+            matter.link_lost(address, self.online.get());
+        }
         self.outbox.borrow_mut().clear();
         self.btp.reset();
         self.btp.set_initiator(false);
@@ -331,7 +341,7 @@ impl Advertiser {
                     );
                     self.set_state(BluetoothAdvertising::Advertising);
                     let ended = self.serve(&*announced, advertised, matter).await;
-                    self.forget_peer();
+                    self.forget_peer(matter);
                     if let Err(error) = announced.stop().await {
                         log::debug!("the advertisement was not taken back cleanly: {error}");
                     }
@@ -375,14 +385,14 @@ impl Advertiser {
         matter: &Matter<'_>,
     ) -> Ended {
         let btp = &self.btp;
-        self.forget_peer();
+        self.forget_peer(matter);
         let link: RefCell<Option<Link>> = RefCell::new(None);
         // Raised when the commissioner subscribed or went away.
         let turned = Notification::new();
         let lost = |link: &RefCell<Option<Link>>| {
             let ended = link.borrow_mut().take();
             if ended.is_some() {
-                self.forget_peer();
+                self.forget_peer(matter);
                 self.set_state(BluetoothAdvertising::Advertising);
                 turned.notify();
                 // Without a commissioner the network of the host has its word again.

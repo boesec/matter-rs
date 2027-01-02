@@ -482,6 +482,12 @@ impl WifiSetup {
                 inner.owed = Some(Command::Commit);
                 inner.fault = Some(fault);
             }
+            (Step::Revert, Ok(())) => {
+                inner.owed = None;
+                // Also where the trial began after the way back was asked for: the
+                // commissioner was gone while the host was still joining.
+                inner.trial = false;
+            }
             (_, Ok(())) => inner.owed = None,
             (_, Err(fault)) => {
                 log::warn!(
@@ -1454,6 +1460,41 @@ mod tests {
         setup.networks().load(&buf[..len]).unwrap();
         work(&setup);
         assert_eq!(host.own(), Vec::new());
+    }
+
+    /// The attempt ends while the host is still joining: the way back is done after the
+    /// join, and leaves no trial, neither on the host nor in what the node says about it.
+    #[test]
+    fn a_join_that_outlives_its_attempt_leaves_no_trial() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let (network, setup) = bench(&host);
+        setup.settle(&network);
+        let mut networks = setup.networks();
+        networks.reset().unwrap();
+        work(&setup);
+        networks.add_or_update(&wifi(HOME, PASSWORD)).unwrap();
+        networks.creds(HOME, &mut |_| {}).unwrap();
+
+        host.hold_joins(true);
+        let controller = setup.controller(&network);
+        let credentials = wifi(PLACEHOLDER, &[]);
+        block_on(async {
+            let mut joining = std::pin::pin!(controller.connect(&credentials));
+            assert!(
+                embassy_time::with_timeout(embassy_time::Duration::from_millis(50), &mut joining)
+                    .await
+                    .is_err()
+            );
+            setup.networks().reset().unwrap();
+            host.hold_joins(false);
+            joining.await.expect("the host joins");
+        });
+        work(&setup);
+        assert_eq!(host.own(), Vec::new());
+        assert_eq!(setup.state(&network).setup, HostWifiSetup::Offered);
+        setup.settle(&network);
+        assert!(setup.is_on_wifi());
     }
 
     /// While the backend still takes a trial back, the node stays what it is: the host

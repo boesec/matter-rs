@@ -188,24 +188,29 @@ pub(crate) fn fixture(keep: impl FnOnce(&Arc<RsMatterEngine>)) -> HostWifiFixtur
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
     use std::time::{Duration, Instant};
 
     use matter_rs_engine::contract::block_on_within;
     use matter_rs_engine::testing::FakeHost;
     use matter_rs_engine::{
-        BluetoothAdvertising, ClusterId, Error, HostWifiSetup, HostWifiState, MemoryStorage,
-        Running, WifiFault, Window,
+        BluetoothAdvertising, ClusterId, CommissioningOptions, CommissioningStep, ControllerEvent,
+        ControllerRunning, Error, HostWifiSetup, HostWifiState, MemoryStorage, NetworkCredentials,
+        NodeId, PairingTarget, Running, SearchOver, WifiFault, Window,
     };
 
     use super::{Commissioner, engine_on};
     use crate::advertise_on_rsmatter::{wait_for_state, wait_until};
     use crate::beacon_fake::FakeBeacon;
     use crate::contract_on_rsmatter::{capture, line_with_a_secret, start, stop};
-    use crate::controller_on_rsmatter::{COMMISSION_TIMEOUT, alone, renderings};
+    use crate::controller_on_rsmatter::{
+        COMMISSION_TIMEOUT, Fixture, accepting, alone, renderings, started,
+    };
     use crate::network_kind_on_rsmatter::{NETWORK_ATTRIBUTES, root_attributes};
 
     const HOME: &[u8] = b"rig-home-7731";
     const PASSWORD: &[u8] = b"rig-password-4409";
+    const OTHER: &[u8] = b"rig-other-2268";
     const WRONG: &[u8] = b"rig-wrong-password-9154";
     const NETWORK_COMMISSIONING: ClusterId = ClusterId::new(0x0031);
     const DESCRIPTOR: ClusterId = ClusterId::new(0x001D);
@@ -358,6 +363,163 @@ mod tests {
             Ok(Vec::new())
         );
         wait_for_state(&*node, BluetoothAdvertising::Advertising);
+        stop(&*node);
+    }
+
+    /// How long the next commissioner may take from the moment the one before was cut off: far
+    /// less than the fail-safe of that one, which a controller that hands over a Wi-Fi arms for
+    /// two minutes and more.
+    const AT_ONCE: Duration = Duration::from_secs(30);
+
+    /// A commissioner that hands the node the Wi-Fi `ssid` and whose link breaks for good: in
+    /// `step`, when it is about to send another message after `sent`. Lets `meanwhile` happen
+    /// once the link is broken, while the commissioner may still be busy with its failure.
+    fn cut_off_at<R>(
+        (step, sent): (CommissioningStep, usize),
+        node: &dyn Running,
+        beacon: &Arc<FakeBeacon>,
+        ssid: &[u8],
+        meanwhile: impl FnOnce() -> R,
+    ) -> R {
+        let fixture = Fixture::new();
+        fixture.air.hear(Arc::clone(beacon));
+        let (running, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+        let controller: Arc<dyn ControllerRunning> = Arc::from(controller);
+        let reported = Arc::clone(&controller);
+        let mut left = None;
+        beacon.cut_when(move |packet| {
+            let mut context = Context::from_waker(Waker::noop());
+            while let Poll::Ready(Ok(event)) = reported.next_event().as_mut().poll(&mut context) {
+                if matches!(event, ControllerEvent::CommissioningStep { step: at, .. } if at == step)
+                {
+                    left = Some(sent);
+                }
+            }
+            // The transport protocol marks the first packet of every message.
+            let begins = packet.first().is_some_and(|flags| flags & 0x01 != 0);
+            match &mut left {
+                Some(0) => begins,
+                Some(left) if begins => {
+                    *left -= 1;
+                    false
+                }
+                _ => false,
+            }
+        });
+        let options = CommissioningOptions::new()
+            .over(SearchOver::Bluetooth)
+            .with_network(NetworkCredentials::wifi(
+                String::from_utf8_lossy(ssid),
+                String::from_utf8_lossy(PASSWORD),
+            ));
+        let target = PairingTarget::Code(code(node));
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                block_on_within(
+                    controller.commission_with(target, NodeId::new(0x71), accepting(), options),
+                    COMMISSION_TIMEOUT,
+                )
+            });
+            wait_until("the link is cut", || beacon.is_cut());
+            let result = meanwhile();
+            // It need not look for the node on the network until its time is over.
+            block_on_within(running.stop(), COMMISSION_TIMEOUT).expect("the controller stops");
+            let first = first.join().expect("the first commissioner ends");
+            assert!(first.is_err(), "commissioned over a link that was cut");
+            result
+        })
+    }
+
+    /// A commissioner goes away without a word before the node is on its network, and the next
+    /// one gets through at once. What the first one left is gone: its fabric, and its Wi-Fi,
+    /// beside which the node would have no room for that of the next.
+    fn the_next_one_gets_through_after(step: CommissioningStep, sent: usize) {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        host.put_on_air(OTHER, Some(PASSWORD), -50);
+        let beacon = FakeBeacon::new();
+        let engine = engine_on(&host, &beacon);
+        let node = start(&engine, Arc::new(MemoryStorage::new()));
+        wait_for_state(&*node, BluetoothAdvertising::Advertising);
+        let next = Commissioner::hearing(&beacon);
+
+        cut_off_at((step, sent), &*node, &beacon, OTHER, || {
+            let cut = Instant::now();
+            wait_for_state(&*node, BluetoothAdvertising::Advertising);
+            wait_until("the fabric is taken back", || {
+                block_on_within(node.fabrics(), COMMISSION_TIMEOUT) == Ok(Vec::new())
+            });
+            next.commission_as(code(&*node), HOME, PASSWORD)
+                .unwrap_or_else(|error| panic!("the next one is refused after {step}: {error}"));
+            let took = cut.elapsed();
+            assert!(took < AT_ONCE, "the next one took {took:?}");
+        });
+
+        wait_until("the Wi-Fi is permanent", || {
+            host.own() == [(HOME.to_vec(), true)]
+        });
+        let fabrics = block_on_within(node.fabrics(), COMMISSION_TIMEOUT).expect("the fabrics");
+        assert_eq!(fabrics.len(), 1, "{fabrics:?}");
+        stop(&*node);
+    }
+
+    /// The link is lost when the node has the root certificate of the commissioner and not yet
+    /// its own: it would take no other root while that attempt lasts.
+    #[test]
+    fn a_link_lost_before_the_noc_makes_room_for_the_next_commissioner() {
+        the_next_one_gets_through_after(CommissioningStep::InstallingCredentials, 1);
+    }
+
+    /// The link is lost when the commissioner has installed its certificate and added the
+    /// Wi-Fi, and has not told the node to join it.
+    #[test]
+    fn a_link_lost_before_the_network_is_asked_for_makes_room_for_the_next_commissioner() {
+        the_next_one_gets_through_after(CommissioningStep::JoiningNetwork, 0);
+    }
+
+    /// The link is lost while the host joins, before the commissioner has an answer, and the
+    /// host has no network for a while longer. That the host was told to join is enough: the
+    /// attempt stays, and the commissioner completes it over the network.
+    #[test]
+    fn a_link_lost_while_the_host_joins_does_not_end_the_commissioning() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        host.make_dead_end(HOME);
+        host.hold_joins(true);
+        let beacon = FakeBeacon::new();
+        let engine = engine_on(&host, &beacon);
+        let node = start(&engine, Arc::new(MemoryStorage::new()));
+        wait_for_state(&*node, BluetoothAdvertising::Advertising);
+        let commissioner = Commissioner::hearing(&beacon);
+        let code = code(&*node);
+
+        std::thread::scope(|scope| {
+            let commissioned = scope.spawn(|| commissioner.commission_as(code, HOME, PASSWORD));
+            wait_until("the host joins", || host.calls().contains(&"connect"));
+            beacon.cut();
+            // The node knows that the link is gone, and waits for a commissioner again.
+            wait_for_state(&*node, BluetoothAdvertising::Advertising);
+            host.hold_joins(false);
+            wait_until("the host is on trial", || {
+                wifi_state(&*node).setup == HostWifiSetup::Trial
+            });
+            // Longer than an attempt that ends with its link takes to be taken back.
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!host.has_network());
+            assert_eq!(host.own(), [(HOME.to_vec(), false)], "the trial is gone");
+            let fabrics = block_on_within(node.fabrics(), COMMISSION_TIMEOUT).expect("the fabrics");
+            assert_eq!(fabrics.len(), 1, "the fabric is gone");
+
+            // The Wi-Fi leads somewhere now.
+            host.put_on_air(HOME, Some(PASSWORD), -40);
+            commissioned
+                .join()
+                .expect("the commissioner ends")
+                .expect("the node is commissioned over the network");
+        });
+        wait_until("the Wi-Fi is permanent", || {
+            host.own() == [(HOME.to_vec(), true)]
+        });
         stop(&*node);
     }
 

@@ -122,6 +122,13 @@ impl Spot {
         }
     }
 
+    fn cut(&self) {
+        let central = lock(&self.subscribed).clone();
+        if let Some(central) = central {
+            self.unsubscribe(&central);
+        }
+    }
+
     fn lose(&self, error: RadioError) {
         *lock(&self.lost) = Some(error);
         lock(&self.subscribed).take();
@@ -130,7 +137,12 @@ impl Spot {
     }
 }
 
+/// Says whether the link of a commissioner breaks off instead of carrying this packet.
+type Breaks = Box<dyn FnMut(&[u8]) -> bool + Send>;
+
 struct Sky {
+    /// Asked before every packet a commissioner writes, until it says that the link breaks.
+    breaks: Arc<Mutex<Option<Breaks>>>,
     /// Why the adapter cannot be used, when it cannot.
     fault: Mutex<Option<BluetoothFault>>,
     spot: Mutex<Option<Arc<Spot>>>,
@@ -166,6 +178,7 @@ impl FakeBeacon {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             sky: Arc::new(Sky {
+                breaks: Arc::new(Mutex::new(None)),
                 fault: Mutex::new(None),
                 spot: Mutex::new(None),
                 reads_battery: AtomicBool::new(false),
@@ -251,6 +264,28 @@ impl FakeBeacon {
         }
     }
 
+    /// Breaks the link of the commissioner that is connected, as when it goes out of range:
+    /// neither side says anything, and the radio stays usable.
+    #[cfg(feature = "ble-transport")]
+    pub(crate) fn cut(&self) {
+        if let Some(spot) = self.spot() {
+            spot.cut();
+        }
+    }
+
+    /// Breaks the link of a commissioner instead of passing a packet of it on, the first time
+    /// `now` says so. It is asked about every packet.
+    #[cfg(feature = "ble-transport")]
+    pub(crate) fn cut_when(&self, now: impl FnMut(&[u8]) -> bool + Send + 'static) {
+        *lock(&self.sky.breaks) = Some(Box::new(now));
+    }
+
+    /// Whether the link that was to break with [`FakeBeacon::cut_when`] is broken.
+    #[cfg(feature = "ble-transport")]
+    pub(crate) fn is_cut(&self) -> bool {
+        lock(&self.sky.breaks).is_none()
+    }
+
     /// How many events of commissioners the node has not read yet.
     pub(crate) fn unread(&self) -> usize {
         self.spot().map_or(0, |spot| spot.events.len())
@@ -261,6 +296,7 @@ impl FakeBeacon {
         self.spot().map(|spot| FakeCentral {
             name: name.to_owned(),
             spot,
+            breaks: Arc::clone(&self.sky.breaks),
         })
     }
 }
@@ -358,6 +394,7 @@ impl Drop for FakeAnnounced {
 pub(crate) struct FakeCentral {
     name: String,
     spot: Arc<Spot>,
+    breaks: Arc<Mutex<Option<Breaks>>>,
 }
 
 impl FakeCentral {
@@ -370,6 +407,13 @@ impl FakeCentral {
         if self.gone() {
             return Err(RadioError::Disconnected);
         }
+        let mut breaks = lock(&self.breaks);
+        if breaks.as_mut().is_some_and(|now| now(&data)) {
+            self.spot.cut();
+            breaks.take();
+            return Err(RadioError::Disconnected);
+        }
+        drop(breaks);
         self.spot.events.push(CentralEvent::Written {
             central: self.name.clone(),
             mtu: Some(MTU),
