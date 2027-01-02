@@ -42,9 +42,10 @@
 //! BTP by this job, so that the node's transport is done with it at once.
 //!
 //! **An attempt ends with its link.** When the link of a commissioner is over, however it
-//! ended, rs-matter is told (`Matter::link_lost`): its secure sessions are removed, and the
-//! fail-safe it armed over them expires there and then, so that the next commissioner is not
-//! refused until the time of the first has run out. A commissioner that has installed its
+//! ended, rs-matter is told (`Matter::link_lost`): its sessions are removed. A passcode
+//! handshake it was in ends there and then and counts as a failed attempt, and a fail-safe it
+//! armed expires, so that the next commissioner is not refused until the time of the first has
+//! run out. A commissioner that has installed its
 //! certificate may have closed Bluetooth on purpose, to go on over the network: while the host
 //! has a network or is joining one, its fail-safe stays and runs its time. When the host does
 //! not get onto that network, the fail-safe ends with the failure.

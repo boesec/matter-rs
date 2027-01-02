@@ -110,6 +110,9 @@ What happens on a machine with NetworkManager (for `wpa_supplicant` see
   that the node is busy. Wait until `fabric_count` of the node is back at what it was, or two
   minutes, and try again. It is also like that when the machine may have a network in spite
   of the failure: through a cable, or because the network service stopped answering.
+- When the Bluetooth connection ends while the pairing code is still being checked, the node
+  is free for the next attempt at once as well. An attempt that ends like this counts as a
+  failed one, as with a wrong code: after 20 of them the commissioning window closes.
 - The password goes to NetworkManager and is kept nowhere else: not in the state directory
   of the service, not in its configuration, never in a log.
 - No other connection of the machine is changed or removed, at any time.

@@ -790,13 +790,85 @@ mod between_two_nodes {
         stop(&*node);
     }
 
+    /// The opcode of the message of a passcode handshake that begins in `packet`, a packet of
+    /// the Bluetooth transport; `None` if none begins there.
+    fn handshake_opcode(packet: &[u8]) -> Option<u8> {
+        const BEGINS: u8 = 0x01;
+        const ACKNOWLEDGES: u8 = 0x08;
+        const MANAGEMENT: u8 = 0x20;
+        const NAMES_ITS_SENDER: u8 = 0x04;
+
+        let flags = *packet.first()?;
+        if flags & BEGINS == 0 || flags & MANAGEMENT != 0 {
+            return None;
+        }
+        // The flags, a number that is acknowledged, the number of the packet, the length.
+        let message = packet.get(4 + usize::from(flags & ACKNOWLEDGES != 0)..)?;
+        // An unsecured message: its header, the id of its sender, the flags of the exchange.
+        let sender = if message.first()? & NAMES_ITS_SENDER == 0 {
+            0
+        } else {
+            8
+        };
+        message.get(8 + sender + 1).copied()
+    }
+
+    /// The link of a commissioner breaks while the node waits for the next message of its
+    /// passcode handshake, the first or the second one. The node ends that handshake with the
+    /// link, so the commissioner gets through on its next link at once. A node that waited for
+    /// the message would answer that it is busy for about half a minute.
+    #[test]
+    fn a_link_lost_in_the_passcode_handshake_makes_room_at_once() {
+        const PAKE1: u8 = 0x22;
+        const PAKE3: u8 = 0x24;
+        const AT_ONCE: Duration = Duration::from_secs(15);
+
+        let fixture = Fixture::new();
+        let (node, controller) = started(&fixture, Arc::new(MemoryStorage::new()));
+        for (message, id) in [(PAKE1, 0x66), (PAKE3, 0x67)] {
+            let id = NodeId::new(id);
+            let beacon = FakeBeacon::new();
+            let light = light_on_air(&fixture, &beacon);
+            let running = light.running();
+            wait_for_state(&*running, BluetoothAdvertising::Advertising);
+            beacon.cut_when(move |packet| handshake_opcode(packet) == Some(message));
+
+            let (commissioned, took) = std::thread::scope(|scope| {
+                let commissioning = scope.spawn(|| {
+                    block_on_within(
+                        controller.commission_with(
+                            PairingTarget::Code(code(&light)),
+                            id,
+                            accepting(),
+                            over_bluetooth(),
+                        ),
+                        COMMISSION_TIMEOUT,
+                    )
+                });
+                wait_until("the link is cut", || beacon.is_cut());
+                let cut = std::time::Instant::now();
+                let commissioned = commissioning.join().expect("the commissioning ends");
+                (commissioned, cut.elapsed())
+            });
+            let commissioned = commissioned.unwrap_or_else(|error| {
+                panic!("not commissioned after a link lost before {message:#04x}: {error}")
+            });
+            assert_eq!(commissioned.node, id);
+            assert!(
+                took < AT_ONCE,
+                "after a link lost before {message:#04x} it took {took:?}"
+            );
+        }
+        stop(&*node);
+    }
+
     /// Wrong passcodes are counted for the window, whichever way they come: ten over the
     /// network and ten over Bluetooth are the twenty after which the window is closed, and
     /// with it the node leaves the air. A handshake that fails is counted when the node gives
     /// up waiting for its end, and the next one is refused as long, so this takes minutes.
     /// That one handshake over Bluetooth is counted at all is shown by the test of the log.
     #[test]
-    #[ignore = "takes seven minutes: twenty passcode handshakes that fail"]
+    #[ignore = "takes two minutes: twenty passcode handshakes that fail"]
     fn wrong_passcodes_over_bluetooth_and_the_network_add_up() {
         const NODE: NodeId = NodeId::new(0x65);
         const WRONG: u32 = 27_182_818;
