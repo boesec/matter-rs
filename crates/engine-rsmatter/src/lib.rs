@@ -144,6 +144,7 @@
 //! | `fix/fail-safe-of-lost-pase-link` (on `fix/fail-safe-of-another-fabric` and `fix/fail-safe-expiry-breadcrumb`) | `Matter::link_lost`: the fail-safe a commissioner armed over Bluetooth ends with its link, unless it can go on over the network; it cannot when `ConnectNetwork` failed and `NetCtl::may_have_network` says no |
 //! | `fix/close-session-ends-fail-safe` (on `fix/fail-safe-of-lost-pase-link` and `fix/unsolicited-close-session`) | A `CloseSession` for the passcode session that armed the fail-safe ends it at once, also after `AddNOC`, so the next commissioner can start |
 //! | `fix/pase-of-lost-link` (on `fix/close-session-ends-fail-safe`) | A passcode handshake ends at once with its Bluetooth link and counts as one failed attempt; one that is refused because of another counts for nothing and leaves that one alone |
+//! | `feat/connect-network-retries` | `NetCtl::should_retry_connect`: a controller can have `ConnectNetwork` answer its first failure instead of repeating it for up to 7.5 seconds |
 //! | `fix/mdns-unreadable-query` | An mDNS query that cannot be read is skipped and logged once at `debug`, no longer once per service as a warning |
 //! | `fix/exchange-overflow-keeps-session` | A request that finds all exchanges of its session in use no longer closes the session: it is dropped, and served when the peer sends it again, also when more than 32 other messages came in between |
 //! | `fix/pase-busy-status` | A device that is busy and one that refuses the passcode are told apart when a passcode session is established |
@@ -1295,8 +1296,9 @@
 //! [`WifiCredentials`](matter_rs_engine::WifiCredentials), whose password is a secret, and
 //! kept in the memory of the engine until the fail-safe ends; rs-matter's own list is
 //! handed a placeholder. The store holds the name of the network only, and only once a
-//! commissioning completed. `ConnectNetwork` is one attempt of the backend: rs-matter's
-//! retries of a join that failed are answered with the result of the first.
+//! commissioning completed. `ConnectNetwork` is one attempt of the backend: rs-matter
+//! answers a join that failed at once and does not repeat it, and a commissioner that sends the
+//! command again gets a new join.
 //!
 //! **The fail-safe decides.** A join is a trial of the backend. When the commissioning
 //! completes, the trial is committed; when the fail-safe runs out or the commissioner

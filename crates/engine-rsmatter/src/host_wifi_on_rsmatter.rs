@@ -496,6 +496,38 @@ mod tests {
         the_next_one_gets_through_after(CommissioningStep::JoiningNetwork, 2, WRONG);
     }
 
+    /// A join that fails is answered without any pause: the host is asked once, and the
+    /// commissioner has its answer well before rs-matter's repetitions, whose pauses alone
+    /// add up to 7.5 seconds, would have ended.
+    #[test]
+    fn a_failed_join_is_answered_at_once() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let beacon = FakeBeacon::new();
+        let engine = engine_on(&host, &beacon);
+        let node = start(&engine, Arc::new(MemoryStorage::new()));
+        wait_for_state(&*node, BluetoothAdvertising::Advertising);
+        let commissioner = Commissioner::hearing(&beacon);
+        let code = code(&*node);
+
+        host.hold_joins(true);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| commissioner.commission_as(code, HOME, WRONG));
+            wait_until("the host joins", || host.calls().contains(&"connect"));
+            let refused = Instant::now();
+            host.hold_joins(false);
+            first
+                .join()
+                .expect("the commissioner ends")
+                .expect_err("a wrong password");
+            let took = refused.elapsed();
+            assert!(took < Duration::from_secs(6), "the answer took {took:?}");
+        });
+        let joins = host.calls().into_iter().filter(|call| *call == "connect");
+        assert_eq!(joins.count(), 1);
+        stop(&*node);
+    }
+
     /// The link is lost while the host joins. The attempt stays as long as the join may
     /// succeed, and when it fails the next commissioner gets through at once. Whether the host
     /// has a network during the join, as one that got no address yet may seem to, makes no

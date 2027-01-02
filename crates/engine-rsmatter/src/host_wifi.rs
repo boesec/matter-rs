@@ -65,10 +65,11 @@
 //! credentials of a network is a placeholder: rs-matter logs what it connects to. The
 //! record in the node's storage holds the name of the committed network and nothing else.
 //!
-//! **One attempt for one command.** rs-matter asks a controller to connect again when an
-//! attempt fails. Joining a host to a network is one attempt of the backend, which takes
-//! its trial back when it fails; the answer of that attempt is the answer to every further
-//! one for the same command.
+//! **One attempt for one command.** Joining a host to a network is one attempt of the
+//! backend, which waits and tries within it and takes its trial back when it fails. So a
+//! failed `ConnectNetwork` is answered at once: rs-matter is told not to repeat it
+//! ([`HostNetCtl::should_retry_connect`]). A commissioner that asks again gets a new join.
+//! After a success the staged network is joined, and asking again joins nothing.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -128,6 +129,8 @@ enum Staged {
     Network {
         ssid: Vec<u8>,
         password: Secret<Vec<u8>>,
+        /// Whether the host joined it: a further `ConnectNetwork` has nothing to do.
+        joined: bool,
     },
     /// The network was removed.
     Removed,
@@ -182,11 +185,12 @@ struct Inner {
     joining: Option<Joining>,
     /// How many joins there were.
     joins: u64,
+    /// How many networks were staged: it tells whether the staged one is still the one a
+    /// join was made for.
+    stagings: u64,
     /// Why the last attempt to join, or what followed it, failed. It stays until the next
     /// attempt, whatever the backend says about itself meanwhile.
     fault: Option<WifiFault>,
-    /// The answer of the attempt of the `ConnectNetwork` that is being handled.
-    answered: Option<Result<(), WifiFault>>,
     /// Whether the join of the `ConnectNetwork` that is being handled failed and left the host
     /// without a network, for certain.
     stranded: bool,
@@ -270,8 +274,8 @@ impl WifiSetup {
                 trial: false,
                 joining: None,
                 joins: 0,
+                stagings: 0,
                 fault: None,
-                answered: None,
                 stranded: false,
                 last: None,
                 recorded: false,
@@ -595,18 +599,17 @@ impl WifiSetup {
         let Some(backend) = &self.backend else {
             return Err(WifiFault::NotSupported);
         };
-        let credentials = {
+        let (credentials, staging) = {
             let inner = self.inner.borrow();
-            if let Some(answered) = inner.answered {
-                return answered;
-            }
-            match &inner.staged {
-                Staged::Network { ssid, password } => Some(WifiCredentials {
+            let credentials = match &inner.staged {
+                Staged::Network { joined: true, .. } => return Ok(()),
+                Staged::Network { ssid, password, .. } => Some(WifiCredentials {
                     ssid: ssid.clone(),
                     password: password.clone(),
                 }),
                 Staged::Unchanged | Staged::Removed => None,
-            }
+            };
+            (credentials, inner.stagings)
         };
         let Some(credentials) = credentials else {
             // The committed network, whose password went to the host long ago: the host
@@ -649,7 +652,6 @@ impl WifiSetup {
         };
         let completed = attempt.end(joined.is_ok());
         let mut inner = self.inner.borrow_mut();
-        inner.answered = Some(joined);
         inner.stranded = stranded;
         match joined {
             Ok(()) => {
@@ -661,6 +663,12 @@ impl WifiSetup {
                     self.posted.notify();
                 }
                 inner.fault = None;
+                // Not when the network was staged anew or taken back meanwhile.
+                if inner.stagings == staging
+                    && let Staged::Network { joined, .. } = &mut inner.staged
+                {
+                    *joined = true;
+                }
                 inner.last = Some((NetworkCommissioningStatusEnum::Success, ssid));
             }
             Err(fault) => {
@@ -808,8 +816,7 @@ impl Networks for HostNetworks<'_> {
         if inner.listed() != Some(network_id) {
             return Err(NetworksErrorCode::NetworkIdNotFound.into());
         }
-        // A `ConnectNetwork` begins: its attempt is yet to be made.
-        inner.answered = None;
+        // A `ConnectNetwork` begins: nothing is known about its join yet.
         inner.stranded = false;
         f(&WirelessCreds::Wifi {
             ssid: PLACEHOLDER,
@@ -853,8 +860,9 @@ impl Networks for HostNetworks<'_> {
         inner.staged = Staged::Network {
             ssid: ssid.to_vec(),
             password: Secret::new(pass.to_vec()),
+            joined: false,
         };
-        inner.answered = None;
+        inner.stagings += 1;
         Ok(0)
     }
 
@@ -881,7 +889,6 @@ impl Networks for HostNetworks<'_> {
             return Err(NetworksErrorCode::NetworkIdNotFound.into());
         }
         inner.staged = Staged::Removed;
-        inner.answered = None;
         Ok(0)
     }
 
@@ -927,7 +934,6 @@ impl Networks for HostNetworks<'_> {
                 self.0.post(Command::Forget);
             }
         }
-        inner.answered = None;
         Ok(())
     }
 
@@ -939,7 +945,6 @@ impl Networks for HostNetworks<'_> {
         inner.committed = None;
         inner.staged = Staged::Unchanged;
         inner.trial = false;
-        inner.answered = None;
         inner.recorded = false;
         inner.forget_join();
         drop(inner);
@@ -956,7 +961,6 @@ impl Networks for HostNetworks<'_> {
         inner.committed = recorded(data);
         inner.staged = Staged::Unchanged;
         inner.trial = false;
-        inner.answered = None;
         inner.recorded = true;
         inner.forget_join();
         drop(inner);
@@ -1079,6 +1083,12 @@ impl NetCtl for HostNetCtl<'_> {
 
     fn may_have_network(&self) -> bool {
         !self.setup.inner.borrow().stranded
+    }
+
+    /// Never: the backend has waited and tried within the one join, and another join would
+    /// keep the commissioner waiting for the same answer.
+    fn should_retry_connect(&self) -> bool {
+        false
     }
 }
 
@@ -1812,36 +1822,26 @@ mod tests {
         assert!(!setup.is_on_wifi());
     }
 
-    /// A join that fails is named, answered once for the whole command, and leaves
-    /// nothing; the way back of the fail-safe leaves the node as it was.
+    /// A join that fails is named and leaves nothing, and is not to be repeated; the next
+    /// `ConnectNetwork` joins again and can succeed. The way back of the fail-safe leaves
+    /// the node as it was.
     #[test]
-    fn a_failed_join_is_answered_once_and_taken_back() {
+    fn a_failed_join_is_final_and_the_next_command_joins_again() {
         let host = FakeHost::new();
         host.put_on_air(HOME, Some(PASSWORD), -40);
         let (network, setup) = bench(&host);
         setup.settle(&network);
         let mut networks = setup.networks();
         let control = setup.controller(&network);
+        assert!(!control.should_retry_connect());
         networks.reset().unwrap();
         work(&setup);
         networks
             .add_or_update(&wifi(HOME, b"unit-wrong-password"))
             .unwrap();
         networks.creds(HOME, &mut |_| {}).unwrap();
-        let joins = |host: &FakeHost| {
-            host.calls()
-                .iter()
-                .filter(|call| **call == "connect")
-                .count()
-        };
-        for _ in 0..3 {
-            assert!(block_on(control.connect(&wifi(PLACEHOLDER, &[]))).is_err());
-        }
-        assert_eq!(
-            joins(&host),
-            1,
-            "the host was asked again for the same command"
-        );
+        assert!(block_on(control.connect(&wifi(PLACEHOLDER, &[]))).is_err());
+        assert_eq!(joins(&host), 1);
         assert_eq!(
             control.last_networking_status().unwrap(),
             Some(NetworkCommissioningStatusEnum::AuthFailure)
@@ -1849,10 +1849,12 @@ mod tests {
         assert_eq!(setup.state(&network).fault, Some(WifiFault::AuthFailed));
         assert_eq!(host.own(), Vec::new());
 
-        // The next command is a new attempt.
+        // The same credentials, and the network takes them now.
+        host.put_on_air(HOME, Some(b"unit-wrong-password"), -40);
         networks.creds(HOME, &mut |_| {}).unwrap();
-        assert!(block_on(control.connect(&wifi(PLACEHOLDER, &[]))).is_err());
+        block_on(control.connect(&wifi(PLACEHOLDER, &[]))).expect("the host joins");
         assert_eq!(joins(&host), 2);
+        assert_eq!(setup.state(&network).setup, HostWifiSetup::Trial);
 
         // The fail-safe expires: nothing was ever recorded.
         networks.reset().unwrap();
@@ -1861,6 +1863,67 @@ mod tests {
         assert_eq!(setup.state(&network).setup, HostWifiSetup::Offered);
         let mut buf = [0u8; 64];
         assert_eq!(networks.save(&mut buf).unwrap(), None);
+    }
+
+    /// A `ConnectNetwork` after a success joins nothing: the host is on the network. A
+    /// network that is staged anew, or again after the way back, is joined.
+    #[test]
+    fn a_joined_network_is_not_joined_again() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let (network, setup) = bench(&host);
+        setup.settle(&network);
+        let mut networks = setup.networks();
+        let control = setup.controller(&network);
+        networks.reset().unwrap();
+        work(&setup);
+        join(&setup, &network);
+        for _ in 0..2 {
+            networks.creds(HOME, &mut |_| {}).unwrap();
+            block_on(control.connect(&wifi(PLACEHOLDER, &[]))).expect("still joined");
+        }
+        assert_eq!(joins(&host), 1);
+        assert_eq!(setup.state(&network).setup, HostWifiSetup::Trial);
+        assert_eq!(
+            control.last_networking_status().unwrap(),
+            Some(NetworkCommissioningStatusEnum::Success)
+        );
+
+        join(&setup, &network);
+        assert_eq!(joins(&host), 2, "staged anew");
+        networks.reset().unwrap();
+        work(&setup);
+        join(&setup, &network);
+        assert_eq!(joins(&host), 3, "staged after the way back");
+    }
+
+    /// The network that is staged while the host joins is not the joined one.
+    #[test]
+    fn a_network_staged_during_a_join_is_joined_itself() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let (network, setup) = bench(&host);
+        setup.networks().reset().unwrap();
+        work(&setup);
+        setup.settle(&network);
+
+        while_joining(&host, &network, &setup, &wifi(HOME, PASSWORD), || {
+            let mut networks = setup.networks();
+            networks.add_or_update(&wifi(HOME, b"unit-other")).unwrap();
+        })
+        .unwrap();
+        setup.networks().creds(HOME, &mut |_| {}).unwrap();
+        let next = block_on(setup.controller(&network).connect(&wifi(PLACEHOLDER, &[])));
+        assert!(next.is_err(), "the other password was never tried");
+        assert_eq!(joins(&host), 2);
+    }
+
+    /// How often the host was told to join.
+    fn joins(host: &FakeHost) -> usize {
+        host.calls()
+            .iter()
+            .filter(|call| **call == "connect")
+            .count()
     }
 
     /// A trial that is not committed is taken back by the way back of the fail-safe, and a
