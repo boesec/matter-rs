@@ -72,10 +72,11 @@
 //! # The rs-matter pin and how to upgrade it
 //!
 //! The workspace manifest pins `rs-matter` and `rs-matter-macros` to one git revision of the
-//! fork <https://github.com/boesec/rs-matter>: `157922dab0da5cd9bf86d256f23b8a409edaa058`, the
-//! head of its branch `matter-rs`. That is `a6785099f09055d57bb6185b69c4f67f34b3daf3` of
-//! 2026-12-22 of <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes
-//! up to that commit, with the fork's own changes merged on top. "Why a fork" below lists
+//! fork <https://github.com/boesec/rs-matter>: the head of its branch `matter-rs`, named by the
+//! `rev` of the `rs-matter` entry in the workspace `Cargo.toml`. That is
+//! `a6785099f09055d57bb6185b69c4f67f34b3daf3` of 2026-12-22 of
+//! <https://github.com/project-chip/rs-matter>, 0.5.1 plus the unreleased changes up to that
+//! commit, with the fork's own changes merged on top. "Why a fork" below lists
 //! them. Since the split of rs-matter into micro crates (`rs-matter-tlv`,
 //! `rs-matter-dm-core`, `rs-matter-im`, `rs-matter-node`, `rs-matter-stack` and the
 //! others), the `rs-matter` crate is a facade that
@@ -141,7 +142,7 @@
 //! | `fix/acl-event-of-add-noc` | The access control event of `AddNOC` names the administrator that sent it over CASE |
 //! | `fix/fail-safe-expiry-breadcrumb` | The end of a fail-safe reports `Breadcrumb` and moves the data version |
 //! | `fix/fail-safe-of-lost-pase-link` (on `fix/fail-safe-of-another-fabric` and `fix/fail-safe-expiry-breadcrumb`) | `Matter::link_lost`: the fail-safe a commissioner armed over Bluetooth ends with its link, unless it can go on over the network; it cannot when `ConnectNetwork` failed and `NetCtl::may_have_network` says no |
-//! | `fix/close-session-ends-fail-safe` (on `fix/fail-safe-of-lost-pase-link` and `fix/unsolicited-close-session`) | A `CloseSession` for the passcode session that armed the fail-safe ends it at once, unless a certificate has been added already, so the next commissioner can start |
+//! | `fix/close-session-ends-fail-safe` (on `fix/fail-safe-of-lost-pase-link` and `fix/unsolicited-close-session`) | A `CloseSession` for the passcode session that armed the fail-safe ends it at once, also after `AddNOC`, so the next commissioner can start |
 //! | `fix/mdns-unreadable-query` | An mDNS query that cannot be read is skipped and logged once at `debug`, no longer once per service as a warning |
 //! | `fix/exchange-overflow-keeps-session` | A request that finds all exchanges of its session in use no longer closes the session: it is dropped, and served when the peer sends it again, also when more than 32 other messages came in between |
 //! | `fix/pase-busy-status` | A device that is busy and one that refuses the passcode are told apart when a passcode session is established |
