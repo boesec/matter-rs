@@ -523,6 +523,42 @@ mod tests {
         stop(&*node);
     }
 
+    /// The host is on the Wi-Fi a moment before its network service says so, and a commissioner
+    /// that lost the Bluetooth link finds the node there and completes the commissioning in
+    /// that moment. The Wi-Fi is permanent like any other.
+    #[test]
+    fn a_commissioning_completed_before_the_join_returns_keeps_the_wifi() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        host.hold_joins(true);
+        let beacon = FakeBeacon::new();
+        let engine = engine_on(&host, &beacon);
+        let node = start(&engine, Arc::new(MemoryStorage::new()));
+        wait_for_state(&*node, BluetoothAdvertising::Advertising);
+        let commissioner = Commissioner::hearing(&beacon);
+        let code = code(&*node);
+
+        std::thread::scope(|scope| {
+            let commissioned = scope.spawn(|| commissioner.commission_as(code, HOME, PASSWORD));
+            wait_until("the host joins", || host.calls().contains(&"connect"));
+            beacon.cut();
+            commissioned
+                .join()
+                .expect("the commissioner ends")
+                .expect("the node is commissioned over the network");
+        });
+        assert_eq!(host.own(), [(HOME.to_vec(), false)], "the join returned");
+
+        host.hold_joins(false);
+        wait_until("the Wi-Fi is permanent", || {
+            host.own() == [(HOME.to_vec(), true)]
+        });
+        wait_until("the node says so", || {
+            wifi_state(&*node).setup == HostWifiSetup::Joined
+        });
+        stop(&*node);
+    }
+
     /// A node whose backend cannot do its work is a node on Ethernet that says why, and
     /// changes nothing on its host.
     #[test]

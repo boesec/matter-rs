@@ -40,6 +40,12 @@
 //! commit that was never made (the process ended between the two), and is committed; any
 //! other trial is one nobody completed, and is taken back.
 //!
+//! **A commissioning can be completed before the join has returned.** The host is on the
+//! network a moment before its network service says so, and a commissioner that finds the
+//! node there completes at once. The network is committed then, and the trial is made
+//! permanent when the join returns. When the join fails after all, what was committed before
+//! counts again.
+//!
 //! **What the node is changes when the work is done.** While a command for the backend is
 //! posted and not carried out, the node stays what it is: a host that is being taken off a
 //! trial has a network for a moment longer, and would make a node on Ethernet of it for
@@ -140,6 +146,18 @@ enum Step {
     Forget,
 }
 
+/// A join for a `ConnectNetwork` that the backend has not answered yet.
+struct Joining {
+    /// Tells it from the join of a later attempt.
+    number: u64,
+    ssid: Vec<u8>,
+    /// Whether the commissioning was completed meanwhile, and what was committed before.
+    completed: Option<Before>,
+}
+
+/// The network that was committed before the one that replaced it.
+struct Before(Option<Vec<u8>>);
+
 struct Inner {
     /// Why the backend cannot do its work, as it said when it was last asked; `None`
     /// while it can.
@@ -151,6 +169,10 @@ struct Inner {
     staged: Staged,
     /// Whether the host is on a network on trial.
     trial: bool,
+    /// The join that is under way for the fail-safe context that is open or was completed.
+    joining: Option<Joining>,
+    /// How many joins there were.
+    joins: u64,
     /// Why the last attempt to join, or what followed it, failed. It stays until the next
     /// attempt, whatever the backend says about itself meanwhile.
     fault: Option<WifiFault>,
@@ -173,6 +195,12 @@ impl Inner {
             Staged::Network { ssid, .. } => Some(ssid),
             Staged::Removed => None,
         }
+    }
+
+    /// The attempt is over without being completed: its join is not one of the next attempt.
+    /// A join whose commissioning was completed stays one.
+    fn forget_join(&mut self) {
+        self.joining.take_if(|joining| joining.completed.is_none());
     }
 }
 
@@ -228,6 +256,8 @@ impl WifiSetup {
                 committed: None,
                 staged: Staged::Unchanged,
                 trial: false,
+                joining: None,
+                joins: 0,
                 fault: None,
                 answered: None,
                 last: None,
@@ -544,6 +574,7 @@ impl WifiSetup {
             };
         };
         let ssid = credentials.ssid.clone();
+        let attempt = Attempt::begin(self, ssid.clone());
         // A join begins with taking back the trial before it, and a commit that is owed
         // is such a trial: it is made first, or the join is refused.
         while !self.commands.borrow().is_empty() {
@@ -561,12 +592,18 @@ impl WifiSetup {
             log::info!("joining the Wi-Fi a commissioner gave the host, on trial");
             backend.connect(credentials).await
         };
+        let completed = attempt.end(joined.is_ok());
         let mut inner = self.inner.borrow_mut();
         inner.answered = Some(joined);
         match joined {
             Ok(()) => {
                 log::info!("the host joined the Wi-Fi");
-                inner.trial = true;
+                // Nothing takes back what is completed: the job makes it permanent.
+                inner.trial = !completed;
+                if completed {
+                    inner.owed = Some(Command::Commit);
+                    self.posted.notify();
+                }
                 inner.fault = None;
                 inner.last = Some((NetworkCommissioningStatusEnum::Success, ssid));
             }
@@ -581,6 +618,55 @@ impl WifiSetup {
         drop(inner);
         host.kick();
         joined
+    }
+}
+
+/// One join for a `ConnectNetwork`, from the command to the answer of the backend. Dropped
+/// before its end, as rs-matter does when a join takes too long, it failed.
+struct Attempt<'a> {
+    setup: &'a WifiSetup,
+    number: u64,
+}
+
+impl<'a> Attempt<'a> {
+    fn begin(setup: &'a WifiSetup, ssid: Vec<u8>) -> Self {
+        let mut inner = setup.inner.borrow_mut();
+        inner.joins += 1;
+        let number = inner.joins;
+        inner.joining = Some(Joining {
+            number,
+            ssid,
+            completed: None,
+        });
+        Self { setup, number }
+    }
+
+    /// The backend answered, and the host is on the network (`joined`) or it is not. Returns
+    /// whether the commissioning was completed meanwhile and the network is to be made
+    /// permanent.
+    fn end(&self, joined: bool) -> bool {
+        let mut inner = self.setup.inner.borrow_mut();
+        let number = self.number;
+        let Some(joining) = inner.joining.take_if(|joining| joining.number == number) else {
+            return false;
+        };
+        let Some(Before(before)) = joining.completed else {
+            return false;
+        };
+        if !joined && inner.committed.as_ref() == Some(&joining.ssid) {
+            log::warn!(
+                "the commissioning was completed, and the host did not stay on the Wi-Fi of the \
+                 commissioner; it is not kept"
+            );
+            inner.committed = before;
+        }
+        joined
+    }
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        self.end(false);
     }
 }
 
@@ -762,6 +848,15 @@ impl Networks for HostNetworks<'_> {
                     inner.trial = false;
                     inner.committed = Some(ssid);
                     self.0.post(Command::Commit);
+                } else if inner
+                    .joining
+                    .as_ref()
+                    .is_some_and(|joining| joining.ssid == ssid)
+                {
+                    let before = Before(inner.committed.replace(ssid));
+                    if let Some(joining) = &mut inner.joining {
+                        joining.completed = Some(before);
+                    }
                 } else {
                     log::warn!(
                         "a commissioner added a Wi-Fi and never had the host join it; it \
@@ -789,6 +884,7 @@ impl Networks for HostNetworks<'_> {
         inner.trial = false;
         inner.answered = None;
         inner.recorded = false;
+        inner.forget_join();
         drop(inner);
         self.0.started.set(true);
         self.0.post(Command::Revert);
@@ -805,6 +901,7 @@ impl Networks for HostNetworks<'_> {
         inner.trial = false;
         inner.answered = None;
         inner.recorded = true;
+        inner.forget_join();
         drop(inner);
         let start = !self.0.started.replace(true);
         self.0.post(if start {
@@ -1495,6 +1592,77 @@ mod tests {
         assert_eq!(setup.state(&network).setup, HostWifiSetup::Offered);
         setup.settle(&network);
         assert!(setup.is_on_wifi());
+    }
+
+    /// Runs `meanwhile` while the host is joining `HOME`, and then lets the join come to its
+    /// end.
+    fn while_joining(
+        host: &FakeHost,
+        network: &HostNetwork,
+        setup: &WifiSetup,
+        meanwhile: impl FnOnce(),
+    ) -> Result<(), rs_matter::dm::clusters::net_comm::NetCtlError> {
+        let mut networks = setup.networks();
+        networks.add_or_update(&wifi(HOME, PASSWORD)).unwrap();
+        networks.creds(HOME, &mut |_| {}).unwrap();
+        host.hold_joins(true);
+        let controller = setup.controller(network);
+        let credentials = wifi(PLACEHOLDER, &[]);
+        block_on(async {
+            let mut joining = std::pin::pin!(controller.connect(&credentials));
+            assert!(
+                embassy_time::with_timeout(embassy_time::Duration::from_millis(50), &mut joining)
+                    .await
+                    .is_err()
+            );
+            meanwhile();
+            host.hold_joins(false);
+            joining.await
+        })
+    }
+
+    /// The commissioning is completed before the join returns. The network is the committed one
+    /// from then on, and when the join fails after all, it is not.
+    #[test]
+    fn a_join_that_fails_after_the_commissioning_is_not_kept() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let (network, setup) = bench(&host);
+        setup.networks().reset().unwrap();
+        work(&setup);
+        setup.settle(&network);
+
+        while_joining(&host, &network, &setup, || {
+            setup.networks().set_managed(true).unwrap();
+            assert_eq!(listed(&setup), [HOME.to_vec()]);
+            assert_eq!(setup.state(&network).setup, HostWifiSetup::Joined);
+            host.take_off_air(HOME);
+        })
+        .unwrap_err();
+        assert_eq!(setup.inner.borrow().owed, None);
+        assert_eq!(listed(&setup), Vec::<Vec<u8>>::new());
+        assert_eq!(host.own(), Vec::new());
+        assert_eq!(setup.state(&network).setup, HostWifiSetup::Offered);
+    }
+
+    /// The commissioning is completed before the join returns, and then a fail-safe expires or
+    /// the last fabric is removed: what is completed is not taken back.
+    #[test]
+    fn a_way_back_during_the_join_leaves_what_is_completed() {
+        let host = FakeHost::new();
+        host.put_on_air(HOME, Some(PASSWORD), -40);
+        let (network, setup) = bench(&host);
+        setup.networks().reset().unwrap();
+        work(&setup);
+        setup.settle(&network);
+
+        while_joining(&host, &network, &setup, || {
+            setup.networks().set_managed(true).unwrap();
+            setup.networks().reset().unwrap();
+        })
+        .unwrap();
+        work(&setup);
+        assert_eq!(host.own(), [(HOME.to_vec(), true)]);
     }
 
     /// While the backend still takes a trial back, the node stays what it is: the host
